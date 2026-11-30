@@ -29,6 +29,158 @@ pub enum Event<'a> {
     Checksums { matched: usize, mismatched: usize, algorithm: &'a str, file: &'a Path },
 }
 
+/// The identifiers a bundle's create jobs would make (components and items,
+/// compound parts included): field_identifier, or the row's id where that's
+/// blank. Fails if a create job's config, CSV or id column can't be read - the
+/// duplicate check must never pass by seeing nothing.
+pub fn identifiers_to_create(dir: &Path, m: &Manifest) -> Result<Vec<String>> {
+    use crate::rollback::yaml_value;
+    let mut out = Vec::new();
+    for step in &m.steps {
+        for config in std::iter::once(step.config.clone()).chain(step.covers.iter().map(|c| format!("{c}.config.yml"))) {
+            let text = std::fs::read_to_string(dir.join(&config)).with_context(|| format!("can't read {config} in the bundle"))?;
+            if yaml_value(&text, "task").as_deref() != Some("create") {
+                continue;
+            }
+            let input = yaml_value(&text, "input_csv").with_context(|| format!("{config} names no input_csv"))?;
+            let id_field = yaml_value(&text, "id_field").unwrap_or_else(|| "id".into());
+            let mut r = csv::ReaderBuilder::new()
+                .flexible(true)
+                .from_path(dir.join(&input))
+                .with_context(|| format!("can't read {input} in the bundle"))?;
+            let h: Vec<String> = r.headers()?.iter().map(|c| c.trim_start_matches('\u{feff}').trim().to_string()).collect();
+            let ident = h.iter().position(|c| c == "field_identifier");
+            let id = h.iter().position(|c| *c == id_field);
+            if ident.is_none() && id.is_none() {
+                bail!("{input} has neither field_identifier nor {id_field} - can't check it for duplicates");
+            }
+            for rec in r.records() {
+                let rec = rec.with_context(|| format!("a row of {input} can't be read"))?;
+                let get = |c: Option<usize>| c.and_then(|c| rec.get(c)).map(str::trim).filter(|v| !v.is_empty());
+                if let Some(v) = get(ident).or_else(|| get(id)) {
+                    out.push(v.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Stop before anything is created if the site already has a node with any
+/// identifier the bundle would create - running an old bundle again, or a
+/// check that missed them, would otherwise make duplicates. Fails closed: if
+/// the site can't be read, nothing runs.
+fn guard_duplicates(cfg: &Config, dir: &Path, m: &Manifest, ev: &mut dyn FnMut(Event)) -> Result<()> {
+    let ids = identifiers_to_create(dir, m)?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    ev(Event::Line(&format!("Checking that none of the {} new collection(s)/series/item(s) is on {} already ...", ids.len(), m.site)));
+    let site = crate::site::Site::new(cfg, Some(&m.site))?;
+    if !site.has_login() {
+        bail!("no login for {} ({}) - organise can't see every node on the site, so it can't make sure this bundle adds no duplicates. Nothing was ingested", m.site, site.cfg.credentials);
+    }
+    let mut roots: Vec<String> = ids.iter().map(|i| i.split('_').take(crate::tree::COLLECTION_SEGMENTS).collect::<Vec<_>>().join("_")).collect();
+    roots.sort();
+    roots.dedup();
+    let mut on_site: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for root in &roots {
+        if crate::progress::cancelled_here() {
+            bail!("stopped before the ingest started");
+        }
+        let found = site.nodes_under(root).with_context(|| {
+            format!("couldn't read what's on {} under {root}, so this bundle can't be checked for duplicates - nothing was ingested; try again", m.site)
+        })?;
+        // Drupal compares identifiers without case: so does this.
+        on_site.extend(found.into_iter().map(|(id, n)| (id.to_lowercase(), n.nid)));
+    }
+    let dupes: Vec<String> = ids.iter().filter_map(|i| on_site.get(&i.to_lowercase()).map(|nid| format!("{i} (node {nid})"))).collect();
+    if !dupes.is_empty() {
+        let shown: Vec<&str> = dupes.iter().take(8).map(String::as_str).collect();
+        bail!(
+            "STOPPED - nothing was ingested: {} of the {} collection(s)/series/item(s) this bundle would create are already on {} ({}{}). Running it would make duplicates. This bundle is out of date (it was written before an earlier ingest). Check the sheet again instead (also after an ingest that stopped partway): organise leaves out what's on the site, and offers to upload files to items that have none. For media that failed in an earlier run: organise repair-media \"{}\"",
+            dupes.len(),
+            ids.len(),
+            m.site,
+            shown.join(", "),
+            if dupes.len() > shown.len() { format!(", +{} more", dupes.len() - shown.len()) } else { String::new() },
+            dir.display()
+        );
+    }
+    ev(Event::Line("  none of them is on the site yet"));
+    Ok(())
+}
+
+/// Items an add-media step uploads to that have media by now (another run,
+/// another machine) are taken out of its CSV, so no second copy is uploaded;
+/// the rest go ahead. Fails closed: a node whose media can't be read stops
+/// the run. Returns the steps left with nothing to do.
+fn guard_media(cfg: &Config, dir: &Path, m: &Manifest, steps: &[&Step], ev: &mut dyn FnMut(Event)) -> Result<Vec<String>> {
+    let mut per_step: Vec<(String, csv::StringRecord, Vec<csv::StringRecord>, usize)> = Vec::new();
+    for s in steps.iter().filter(|s| s.name.starts_with("add-media-")) {
+        let p = dir.join(format!("{}.csv", s.name));
+        let mut r = csv::ReaderBuilder::new().flexible(true).from_path(&p).with_context(|| format!("can't read {}", p.display()))?;
+        let h = r.headers()?.clone();
+        let col = h.iter().position(|c| c.trim_start_matches('\u{feff}') == "node_id").with_context(|| format!("{} has no node_id column", p.display()))?;
+        let rows: Vec<csv::StringRecord> = r.records().collect::<std::result::Result<_, _>>()?;
+        per_step.push((s.name.clone(), h, rows, col));
+    }
+    let mut nids: Vec<String> = per_step.iter().flat_map(|(_, _, rows, col)| rows.iter().filter_map(|r| r.get(*col).map(|v| v.trim().to_string()))).filter(|v| !v.is_empty()).collect();
+    nids.sort();
+    nids.dedup();
+    if nids.is_empty() {
+        return Ok(vec![]);
+    }
+    ev(Event::Line(&format!("Checking that the {} item(s) getting a file still have no media ...", nids.len())));
+    let site = crate::site::Site::new(cfg, Some(&m.site))?;
+    let mut has: std::collections::BTreeMap<String, usize> = Default::default();
+    for nid in &nids {
+        if crate::progress::cancelled_here() {
+            bail!("stopped before the ingest started");
+        }
+        let media = site
+            .media_ids(nid)
+            .with_context(|| format!("couldn't read the media of node {nid}, so organise can't make sure it doesn't upload a second copy - nothing was ingested; try again"))?;
+        if !media.is_empty() {
+            has.insert(nid.clone(), media.len());
+        }
+    }
+    if has.is_empty() {
+        ev(Event::Line("  none of them has media yet"));
+        return Ok(vec![]);
+    }
+    let shown: Vec<String> = has.iter().take(8).map(|(n, k)| format!("node {n} ({k} media)")).collect();
+    ev(Event::Line(&format!(
+        "  {} of them have media now - left out, so no second copy is uploaded: {}{}",
+        has.len(),
+        shown.join(", "),
+        if has.len() > shown.len() { format!(", +{} more", has.len() - shown.len()) } else { String::new() }
+    )));
+    let mut empty = Vec::new();
+    for (name, h, rows, col) in per_step {
+        let keep: Vec<&csv::StringRecord> = rows.iter().filter(|r| !r.get(col).is_some_and(|v| has.contains_key(v.trim()))).collect();
+        if keep.len() == rows.len() {
+            continue;
+        }
+        let p = dir.join(format!("{name}.csv"));
+        let tmp = p.with_extension("csv.organise-tmp");
+        let mut w = csv::Writer::from_path(&tmp)?;
+        w.write_record(&h)?;
+        for r in &keep {
+            w.write_record(*r)?;
+        }
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, &p)?;
+        if keep.is_empty() {
+            empty.push(name);
+        }
+    }
+    Ok(empty)
+}
+
 /// `--no-firewall-check`: skip the JPEG firewall check for this run.
 pub static SKIP_FIREWALL_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -423,7 +575,7 @@ pub fn run_bundle_with(cfg: &Config, dir: &Path, check_only: bool, ev: &mut dyn 
     say(ev, format!("Bundle for {} ({}): {} component(s), {} item(s), {} new term(s){extra}", m.site, m.host, m.components, m.items, m.new_terms));
 
     // Every Workbench run, in order, for the "step n of N" count.
-    let (terms, rest): (Vec<_>, Vec<_>) = m.steps.iter().partition(|s| s.name.starts_with("terms-"));
+    let (terms, mut rest): (Vec<_>, Vec<_>) = m.steps.iter().partition(|s| s.name.starts_with("terms-"));
     // The firewall check (JPEGs only), before anything reaches the site.
     let waf = cfg.waf_reencode(&m.site);
     let skip = SKIP_FIREWALL_CHECK.load(std::sync::atomic::Ordering::Relaxed);
@@ -432,6 +584,21 @@ pub fn run_bundle_with(cfg: &Config, dir: &Path, check_only: bool, ev: &mut dyn 
     } else {
         crate::waf::uploads(cfg, dir, &m)?.1.iter().filter(|u| crate::waf::is_jpeg(&u.path)).count()
     };
+    // Before anything else reaches the site: no duplicates.
+    if !check_only {
+        guard_duplicates(cfg, dir, &m, ev)?;
+        // Files for items already on the site that had none at the check: if
+        // one has media now (an earlier run, another machine), stop - another
+        // upload would be a second copy. Replacing media is its own choice.
+        if !rest.iter().any(|s| s.name == crate::bundle::DELETE_OLD_MEDIA) {
+            let empty = guard_media(cfg, dir, &m, &rest, ev)?;
+            rest.retain(|s| !empty.contains(&s.name));
+            if terms.is_empty() && rest.is_empty() {
+                say(ev, "\nNothing left to do - every item that was to get a file has media already.".into());
+                return Ok(());
+            }
+        }
+    }
     if waf != crate::config::WafReencode::Off {
         if check_only {
             say(ev, "(the firewall check of the JPEGs runs with the ingest, not with --check-only)".into());
@@ -619,6 +786,55 @@ fn check_step(cfg: &Config, dir: &Path, config: &str, name: &str, ev: &mut dyn F
 #[cfg(test)]
 mod pause_tests {
     use super::*;
+
+    #[test]
+    fn lists_what_a_bundle_would_create() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        std::fs::write(d.join("components.config.yml"), "task: create
+input_csv: components.csv
+id_field: id
+").unwrap();
+        std::fs::write(d.join("components.csv"), "id,parent_id,field_identifier
+2024_19,,2024_19
+2024_19_1,2024_19,2024_19_1
+").unwrap();
+        std::fs::write(d.join("items.config.yml"), "task: create
+input_csv: items.csv
+id_field: id
+").unwrap();
+        std::fs::write(d.join("items.csv"), "id,field_identifier,file
+2024_19_1_001,2024_19_1_001,a.jpg
+2024_19_1_002-01,2024_19_1_002-01,b.jpg
+").unwrap();
+        std::fs::write(d.join("add-media-image.config.yml"), "task: add_media
+input_csv: add-media-image.csv
+").unwrap();
+        std::fs::write(d.join("add-media-image.csv"), "node_id,file
+12,c.jpg
+").unwrap();
+        let m: Manifest = toml::from_str(
+            "site='dev'
+host='h'
+source='s'
+created='unix:1'
+collections=[]
+components=2
+items=2
+files=2
+new_terms=0
+             [[steps]]
+name='components'
+config='components.config.yml'
+covers=['items']
+             [[steps]]
+name='add-media-image'
+config='add-media-image.config.yml'
+",
+        )
+        .unwrap();
+        assert_eq!(identifiers_to_create(d, &m).unwrap(), ["2024_19", "2024_19_1", "2024_19_1_001", "2024_19_1_002-01"]);
+    }
 
     #[test]
     fn reads_pauses_from_the_log_as_it_grows() {

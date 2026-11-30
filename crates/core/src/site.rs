@@ -98,6 +98,11 @@ impl Site {
         })
     }
 
+    /// Credentials were found: JSON:API shows unpublished nodes only with them.
+    pub fn has_login(&self) -> bool {
+        self.auth.is_some()
+    }
+
     pub fn host(&self) -> &str {
         self.cfg.host.trim_end_matches('/')
     }
@@ -436,9 +441,11 @@ impl Site {
                 let doc = self.get_json(&u)?;
                 for item in doc["data"].as_array().into_iter().flatten() {
                     let a = &item["attributes"];
-                    let (Some(id), Some(nid)) = (a["field_identifier"].as_str(), a["drupal_internal__nid"].as_i64())
-                    else {
-                        continue;
+                    // One value, or the first of several.
+                    let id = a["field_identifier"].as_str().or_else(|| a["field_identifier"][0].as_str());
+                    let (Some(id), Some(nid)) = (id, a["drupal_internal__nid"].as_i64()) else {
+                        // The filter matched it, so it has an identifier: one that can't be read is an error, not "not there".
+                        bail!("{}: a node under {prefix} came back without a readable field_identifier", self.host());
                     };
                     out.push((
                         id.trim().to_string(),

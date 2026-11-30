@@ -27,8 +27,13 @@ pub fn main(cli: Cli) -> Result<()> {
             // the same typed confirmation as opening a sheet for it.
             let m = bundle::Manifest::read(Path::new(&bundle))?;
             let (site_name, site_cfg) = cfg.site(Some(&m.site))?;
+            if !check_only {
+                print_plan(&m);
+            }
             if site_cfg.confirm && !check_only && !cli.yes {
                 confirm_typed(&site_name, &site_cfg.host)?;
+            } else if !check_only && !cli.yes && std::io::stdin().is_terminal() {
+                confirm_yes(&site_name)?;
             }
             return tui::ingest(&cfg, Path::new(&bundle), check_only);
         }
@@ -170,6 +175,39 @@ pub fn main(cli: Cli) -> Result<()> {
         tui::ingest(&cfg, &written.dir, false)?;
     } else {
         println!("\nTo ingest: organise ingest \"{}\"", written.dir.display());
+    }
+    Ok(())
+}
+
+/// What `organise ingest` is about to do, before it asks.
+fn print_plan(m: &bundle::Manifest) {
+    println!("Bundle written {} for {} ({}) from {}", bundle_age(&m.created), m.site, m.host, m.source);
+    println!("  creates: {} collection(s)/series/file(s), {} item(s) with {} file(s), {} term(s)", m.components, m.items, m.files, m.new_terms);
+    if m.updates > 0 || m.media > 0 {
+        println!("  items already on the site: {} updated, {} given a file", m.updates, m.media);
+    }
+    println!("  (it checks the site first and stops if any of the new ones is there already - check the sheet again to start from what's on the site now)");
+}
+
+fn bundle_age(created: &str) -> String {
+    let Some(secs) = created.strip_prefix("unix:").and_then(|s| s.parse::<u64>().ok()) else { return "at an unknown time".into() };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(secs);
+    let mins = now.saturating_sub(secs) / 60;
+    match mins {
+        0..=1 => "just now".into(),
+        2..=119 => format!("{mins} minutes ago"),
+        120..=2879 => format!("{} hours ago", mins / 60),
+        _ => format!("{} days ago", mins / 1440),
+    }
+}
+
+fn confirm_yes(site: &str) -> Result<()> {
+    print!("Ingest into {site}? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+        bail!("not started");
     }
     Ok(())
 }

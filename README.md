@@ -162,6 +162,9 @@ You can check the same sheet again after an ingest stops, or to add more items:
 - organise skips the items that are already on the site.
 - If an item on the site has no media and its file is in the files folder, organise asks to upload the file.
 - To change items that are already on the site, press `u`. Select the fields to overwrite from the sheet, or select "Replace their media".
+- The check says how many items are already on the site. organise never creates them again.
+- Press `i` to see what the ingest creates and what it leaves alone. Press `i` again to start.
+- Always check the sheet again before you ingest again. Do not run an old bundle again: `organise ingest` stops if anything that the bundle creates is on the site already.
 
 ### Undo an ingest
 

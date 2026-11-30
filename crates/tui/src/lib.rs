@@ -910,8 +910,21 @@ impl App {
         let mut summary = vec![
             format!("Site: {} ({})", m.site, m.host),
             format!("Collections: {}", m.collections.join(", ")),
-            format!("{} component(s), {} item(s), {} file(s), {} new term(s)", m.components, m.items, m.files, m.new_terms),
+            String::new(),
+            "WHAT THE INGEST CREATES (new on the site):".into(),
+            format!("  {} collection(s)/series/file(s), {} item(s) with {} file(s), {} term(s)", m.components, m.items, m.files, m.new_terms),
         ];
+        let on_site = r.report.on_site_items.len();
+        if on_site > 0 {
+            summary.push(format!("ALREADY ON THE SITE (left alone, not created again): {on_site} item(s)"));
+            if m.updates > 0 {
+                summary.push(format!("  of these, {} get their fields overwritten from the sheet", m.updates));
+            }
+            if m.media > 0 {
+                summary.push(format!("  of these, {} get a file uploaded to them", m.media));
+            }
+        }
+        summary.push("Before it starts, the ingest checks the site again and stops if any of the new ones is there already.".into());
         if m.skipped_rows > 0 {
             summary.push(format!("Left out: {} row(s) - see {}", m.skipped_rows, w.dir.join(sacda::precheck::Gap::NoFile.csv()).display()));
         }
@@ -934,6 +947,7 @@ impl App {
             ));
         }
         summary.push(String::new());
+        summary.push("Press i to start the ingest, or Enter to stop here.".into());
         summary.push(format!("Run later with:  organise ingest \"{}\"", w.dir.display()));
         self.screen = Screen::Written { dir: w.dir.clone(), summary };
         Ok(w.dir)
@@ -1737,11 +1751,14 @@ fn perform(app: &mut App, term: &mut Term, action: Action) -> Result<Flow> {
             }
             busy(app, term, "Writing the bundle ...")?;
             match app.write() {
-                Ok(dir) => {
-                    app.status.clear();
-                    if ingest {
-                        return Ok(Flow::Ingest(dir));
-                    }
+                Ok(_) => {
+                    // Never straight into an ingest: the plan is shown first,
+                    // and i on it starts the ingest.
+                    app.status = if ingest {
+                        "Check what the ingest creates and what's left alone, then press i to start".into()
+                    } else {
+                        String::new()
+                    };
                 }
                 Err(e) => app.status = format!("{e:#}"),
             }

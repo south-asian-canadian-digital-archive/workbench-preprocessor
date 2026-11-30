@@ -315,6 +315,30 @@ pub fn structure(s: &mut Session, table: &Table, report: &mut Report) {
         }
     }
     existing_items(s, report);
+    // How many are on the site, said once and plainly: they're left out.
+    if !report.on_site_items.is_empty() {
+        let total = report.tree.of_kind(Kind::Item).count();
+        let n = report.on_site_items.len();
+        let mut changes = Vec::new();
+        if !report.missing_media.is_empty() {
+            changes.push(format!("{} of them have no media (see files)", report.missing_media.len()));
+        }
+        if !report.update_columns.is_empty() {
+            changes.push(format!("their fields {} get overwritten", report.update_columns.join(", ")));
+        }
+        if report.replace_media {
+            changes.push("their media gets replaced".to_string());
+        }
+        report.findings.push(Finding::new(
+            Warning,
+            "structure",
+            format!(
+                "{n} of the {total} item(s) are ALREADY ON THE SITE (an earlier ingest) - they are skipped, never created again; {} will be created{}",
+                total.saturating_sub(n),
+                if changes.is_empty() { " (u: update their fields or media instead)".to_string() } else { format!(" ({})", changes.join("; ")) }
+            ),
+        ));
+    }
     // Nothing to do: every item picked is on the site already.
     let new_items = report.tree.of_kind(Kind::Item).filter(|n| !report.on_site_items.contains(&n.id)).count();
     let other_work = !report.missing_media.is_empty() || !report.update_columns.is_empty() || report.replace_media;
@@ -717,8 +741,9 @@ fn existing_items(s: &mut Session, report: &mut Report) {
                         Warning,
                         "files",
                         format!(
-                            "{} item(s) are on the site without any media, and their file is in the files folder ({}{more}) - upload it to them?",
+                            "{} of the {} item(s) already on the site have no media at all, and their file is in the files folder ({}{more}) - upload it to them? (items that have media are left alone)",
                             missing.len(),
+                            n,
                             shown.join(", ")
                         ),
                     )
