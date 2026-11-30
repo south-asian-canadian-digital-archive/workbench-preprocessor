@@ -167,13 +167,20 @@ You can check the same sheet again after an ingest stops, or to add more items:
 
 After an ingest stops, fails or ends, press `r` on the ingest screen. Select what to delete: new terms, collections and series, items. organise deletes items first, then their collections, then the terms.
 
+### Files the site firewall blocks
+
+The firewall in front of sacda.ufv.ca blocks some JPEGs (about 1 in 100-200). Before an ingest into prod, organise sends each JPEG to the site one time, without a login, to find the blocked JPEGs. organise saves each blocked JPEG again at high quality into `reencoded/` in the bundle folder, and uploads that copy. The original file does not change. The metadata stays the same. `reencoded/manifest.csv` lists each copy.
+
+If an ingest ends with "Media for ... not created", run `organise repair-media <bundle-folder>`. It finds the failed files, checks them, and writes a small bundle that adds them to their items.
+
 ## Commands
 
 ```
-organise                         open the screen
-organise sheet.xlsx --site test  open the screen with this sheet
-organise doctor                  check this computer and each site
-organise ingest <bundle-folder>  ingest a bundle that organise wrote before
+organise                               open the screen
+organise sheet.xlsx --site test        open the screen with this sheet
+organise doctor                        check this computer and each site
+organise ingest <bundle-folder>        ingest a bundle that organise wrote before
+organise repair-media <bundle-folder>  add media that failed to upload to its items
 ```
 
 `organise --help` lists all options. The [Command line](https://github.com/south-asian-canadian-digital-archive/workbench-preprocessor/wiki/Command-line) page describes them.

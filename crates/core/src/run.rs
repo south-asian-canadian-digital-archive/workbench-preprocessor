@@ -29,6 +29,9 @@ pub enum Event<'a> {
     Checksums { matched: usize, mismatched: usize, algorithm: &'a str, file: &'a Path },
 }
 
+/// `--no-firewall-check`: skip the JPEG firewall check for this run.
+pub static SKIP_FIREWALL_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Lines Workbench prints once per record.
 fn is_record(line: &str) -> bool {
     let t = line.trim_start().trim_start_matches(['+', '-', ' ']);
@@ -421,8 +424,29 @@ pub fn run_bundle_with(cfg: &Config, dir: &Path, check_only: bool, ev: &mut dyn 
 
     // Every Workbench run, in order, for the "step n of N" count.
     let (terms, rest): (Vec<_>, Vec<_>) = m.steps.iter().partition(|s| s.name.starts_with("terms-"));
-    let runs = if check_only { terms.len() + rest.len() } else { 2 * (terms.len() + rest.len()) };
+    // The firewall check (JPEGs only), before anything reaches the site.
+    let waf = cfg.waf_reencode(&m.site);
+    let skip = SKIP_FIREWALL_CHECK.load(std::sync::atomic::Ordering::Relaxed);
+    let jpegs = if check_only || skip || waf == crate::config::WafReencode::Off {
+        0
+    } else {
+        crate::waf::uploads(cfg, dir, &m)?.1.iter().filter(|u| crate::waf::is_jpeg(&u.path)).count()
+    };
+    if waf != crate::config::WafReencode::Off {
+        if check_only {
+            say(ev, "(the firewall check of the JPEGs runs with the ingest, not with --check-only)".into());
+        } else if skip {
+            say(ev, "(firewall check skipped for this run: --no-firewall-check)".into());
+        }
+    }
+    let runs = usize::from(jpegs > 0) + if check_only { terms.len() + rest.len() } else { 2 * (terms.len() + rest.len()) };
     let mut n = 0;
+    let mut waf_summary = None;
+    if jpegs > 0 {
+        n += 1;
+        ev(Event::Stage { label: "firewall check", index: n, of: runs, total: jpegs, checking: false });
+        waf_summary = crate::waf::prepare(cfg, dir, &m, waf, crate::waf::Scope::Jpegs, ev)?.summary();
+    }
     let check = |ev: &mut dyn FnMut(Event), step: &Step, n: &mut usize| -> Result<()> {
         *n += 1;
         let label = format!("check {}", step.name);
@@ -563,9 +587,18 @@ pub fn run_bundle_with(cfg: &Config, dir: &Path, check_only: bool, ev: &mut dyn 
         for p in &problems {
             say(ev, format!("  {p}"));
         }
+        if let Some(s) = &waf_summary {
+            say(ev, s.clone());
+        }
+        if problems.iter().any(|p| p.contains("Media for ") && p.contains(" not created")) {
+            say(ev, format!("Media that failed can be added to its nodes with: organise repair-media \"{}\"", dir.display()));
+        }
         bail!("{} Workbench error(s) during the ingest", problems.len());
     }
     say(ev, "\nIngest finished. Derivatives (thumbnails, OCR) keep generating on the site for a while.".into());
+    if let Some(s) = waf_summary {
+        say(ev, s);
+    }
     Ok(())
 }
 

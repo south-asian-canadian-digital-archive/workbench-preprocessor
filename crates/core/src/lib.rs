@@ -16,6 +16,7 @@
 //! - `doctor`     machine + site health check
 //! - `sheets`     Google Sheets history + per-sheet settings (files folder)
 //! - `progress`   progress + cancel handle for a check running elsewhere
+//! - `waf`        find the JPEGs the site's firewall blocks, save them again so they pass
 
 pub mod authority;
 pub mod bundle;
@@ -34,6 +35,7 @@ pub mod source;
 pub mod subset;
 pub mod suggest;
 pub mod tree;
+pub mod waf;
 
 /// Write a file whole or not at all: to a temp file beside it, then renamed
 /// over it. A crash, or two organise windows saving at once, can't leave half

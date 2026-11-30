@@ -92,7 +92,7 @@ fn yaml_str(s: &str) -> String {
 /// what's after the last `/` - with `\` it kept the whole path as the file's
 /// name ("C:\Users\...\photo.tif"), which broke derivatives. Python on
 /// Windows opens `C:/Users/...` the same.
-fn csv_path(p: &Path) -> String {
+pub(crate) fn csv_path(p: &Path) -> String {
     slashes(&p.to_string_lossy(), cfg!(windows))
 }
 
@@ -470,18 +470,8 @@ pub fn write(cfg: &Config, site: &str, table: &Table, report: &Report, applied: 
     // --- configs -------------------------------------------------------------
     let tag = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "bundle".into());
     let templates = cfg.g_root.join("config/templates");
-    let common = fs::read_to_string(templates.join("common.yml")).context("config/templates/common.yml")?;
     let logs = cfg.g_root.join("logs/organise");
-    fs::create_dir_all(&logs)?;
-    fs::create_dir_all(cfg.g_root.join("rollback/csv"))?;
-    fs::create_dir_all(cfg.g_root.join("rollback/config"))?;
-    let common = common
-        .replace("{{host}}", &yaml_str(&site_cfg.host))
-        .replace("{{credentials}}", &path_str(&cfg.g_root.join(&site_cfg.credentials)))
-        .replace("{{input_dir}}", &path_str(&dir))
-        .replace("{{subdelimiter}}", &yaml_str(&ctx.subdelim))
-        .replace("{{id_map}}", &path_str(&logs.join(format!("{site}-id-map.db"))))
-        .replace("{{rollback_dir}}", &path_str(&cfg.g_root.join("rollback/csv")));
+    let common = common_yaml(cfg, site, &dir)?;
     let render = |template: &str, name: &str, vars: &[(&str, String)]| -> Result<String> {
         let mut text = fs::read_to_string(templates.join(template)).with_context(|| format!("config/templates/{template}"))?;
         text = text
@@ -569,6 +559,23 @@ pub fn write(cfg: &Config, site: &str, table: &Table, report: &Report, applied: 
     fs::write(dir.join("bundle.toml"), toml::to_string_pretty(&manifest)?)?;
     fs::write(dir.join("precheck-report.txt"), report_text(report, applied, table))?;
     Ok(Written { dir, manifest })
+}
+
+/// config/templates/common.yml for `site`, with `dir` as Workbench's input_dir.
+pub fn common_yaml(cfg: &Config, site: &str, dir: &Path) -> Result<String> {
+    let (_, site_cfg) = cfg.site(Some(site))?;
+    let common = fs::read_to_string(cfg.g_root.join("config/templates/common.yml")).context("config/templates/common.yml")?;
+    let logs = cfg.g_root.join("logs/organise");
+    fs::create_dir_all(&logs)?;
+    fs::create_dir_all(cfg.g_root.join("rollback/csv"))?;
+    fs::create_dir_all(cfg.g_root.join("rollback/config"))?;
+    Ok(common
+        .replace("{{host}}", &yaml_str(&site_cfg.host))
+        .replace("{{credentials}}", &path_str(&cfg.g_root.join(&site_cfg.credentials)))
+        .replace("{{input_dir}}", &path_str(dir))
+        .replace("{{subdelimiter}}", &yaml_str(&cfg.sacda.ingest.subdelimiter))
+        .replace("{{id_map}}", &path_str(&logs.join(format!("{site}-id-map.db"))))
+        .replace("{{rollback_dir}}", &path_str(&cfg.g_root.join("rollback/csv"))))
 }
 
 /// The extra Workbench jobs for items already on the site.
@@ -692,7 +699,7 @@ pub const DELETE_OLD_MEDIA: &str = "delete-old-media";
 /// default list, WorkbenchConfig.get_media_types), so a file added later lands
 /// where the first one would have: a TIFF is a `file`, not an `image` (the
 /// image field takes web formats only).
-fn workbench_media_type(ext: &str) -> &'static str {
+pub(crate) fn workbench_media_type(ext: &str) -> &'static str {
     match ext.to_lowercase().as_str() {
         "png" | "gif" | "jpg" | "jpeg" => "image",
         "pdf" | "doc" | "docx" | "ppt" | "pptx" => "document",

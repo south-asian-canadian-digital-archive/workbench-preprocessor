@@ -23,6 +23,24 @@ pub struct SiteCfg {
     /// `[ingest] max_upload_mb`). DEV's Cloudflare tunnel stops at 100.
     #[serde(default)]
     pub max_upload_mb: Option<u64>,
+    /// What to do about JPEGs this site's firewall blocks (overrides
+    /// `[ingest] waf_reencode`).
+    #[serde(default)]
+    pub waf_reencode: Option<WafReencode>,
+}
+
+/// Before an ingest, organise can send each JPEG once (no login) to see if
+/// the site's firewall blocks it, and save a blocked one again so it passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WafReencode {
+    /// Check, and re-encode blocked JPEGs into <bundle>/reencoded/.
+    Auto,
+    /// No check.
+    #[default]
+    Off,
+    /// Check and list what's blocked; stop the ingest if anything is.
+    ProbeOnly,
 }
 
 fn default_thesaurus() -> String {
@@ -44,6 +62,9 @@ pub struct IngestCfg {
     /// Upload limit in MB for sites that don't set their own; 0 = no limit.
     #[serde(default = "d_max_upload")]
     pub max_upload_mb: u64,
+    /// The firewall check for sites that don't set their own.
+    #[serde(default)]
+    pub waf_reencode: WafReencode,
 }
 
 fn d_max_upload() -> u64 {
@@ -75,6 +96,7 @@ impl Default for IngestCfg {
             multi_file_model: d_multi(),
             no_file_model: d_nofile(),
             max_upload_mb: d_max_upload(),
+            waf_reencode: WafReencode::default(),
         }
     }
 }
@@ -298,6 +320,11 @@ impl Config {
                 self.sacda.sites.keys().cloned().collect::<Vec<_>>().join(", ")
             ),
         }
+    }
+
+    /// The firewall check for `site`.
+    pub fn waf_reencode(&self, site: &str) -> WafReencode {
+        self.sacda.sites.get(site).and_then(|s| s.waf_reencode).unwrap_or(self.sacda.ingest.waf_reencode)
     }
 
     /// The workbench checkout that holds g/ (where `workbench` itself lives).

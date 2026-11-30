@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 pub fn main(cli: Cli) -> Result<()> {
     let g = cli.g.as_deref().map(Path::new);
+    if cli.no_firewall_check {
+        organise::sacda::run::SKIP_FIREWALL_CHECK.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     match cli.command {
         Some(Command::Doctor { site }) => {
             if !doctor::print(site.as_deref()) {
@@ -28,6 +31,18 @@ pub fn main(cli: Cli) -> Result<()> {
                 confirm_typed(&site_name, &site_cfg.host)?;
             }
             return tui::ingest(&cfg, Path::new(&bundle), check_only);
+        }
+        Some(Command::RepairMedia { bundle }) => {
+            let cfg = Config::load(g)?;
+            let out = organise::sacda::waf::repair(&cfg, Path::new(&bundle), &mut |e| {
+                if let organise::sacda::run::Event::Line(l) = e {
+                    println!("{l}");
+                }
+            })?;
+            if let Some(out) = out {
+                println!("\nTo add them: organise ingest \"{}\"", out.display());
+            }
+            return Ok(());
         }
         _ => {}
     }

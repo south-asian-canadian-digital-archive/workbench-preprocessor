@@ -80,6 +80,10 @@ pub struct Cli {
     #[arg(long)]
     pub offline: bool,
 
+    /// Don't send the JPEGs to the site's firewall first to find the ones it blocks (sites with waf_reencode set)
+    #[arg(long, global = true)]
+    pub no_firewall_check: bool,
+
     /// Path to the g/ folder, if organise can't find it
     #[arg(long, value_name = "DIR", global = true)]
     pub g: Option<String>,
@@ -99,5 +103,13 @@ pub enum Command {
         /// Only run Workbench's checks
         #[arg(long)]
         check_only: bool,
+    },
+    /// After an ingest with "Media for ... not created" errors: write
+    /// <BUNDLE_DIR>/repair-media, which adds the files to their nodes (the
+    /// nodes are not made again). Files the site's firewall blocks are checked
+    /// and JPEGs among them saved again so they pass.
+    RepairMedia {
+        #[arg(value_name = "BUNDLE_DIR")]
+        bundle: String,
     },
 }
