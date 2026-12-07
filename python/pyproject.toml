@@ -1,0 +1,5 @@
+[project]
+name = "organise-workbench-spike"
+version = "0.0.1"
+requires-python = ">=3.12"
+dependencies = ["textual>=0.89,<7", "requests", "requests-cache", "ruamel.yaml", "pyparsing<3.2", "progress_bar", "openpyxl", "unidecode", "cryptography", "edtf_validate", "typing-extensions", "rich"]

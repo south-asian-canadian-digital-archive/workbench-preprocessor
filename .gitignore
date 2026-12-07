@@ -47,3 +47,8 @@ NUL
 
 # update.ps1 pulls release binaries from GitHub releases at runtime now
 bin/
+
+# Python feasibility spike and local credentials
+python/.venv/
+python/__pycache__/
+g/credentials-*.yml
