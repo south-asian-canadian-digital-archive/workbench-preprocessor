@@ -44,4 +44,4 @@ cargo clippy --all-targets      # keep it clean
 2. `gh workflow run draft-release.yml -f tag=vX`. If a platform job is cancelled (runner queue), run `gh run rerun --failed`.
 3. Download the assets and verify them with `shasum -a 256 -c SHASUMS256.txt`.
 4. Publish: the title is the tag only, and the notes start with a "What changed" section. Use `gh release edit vX --title vX --notes-file ... --draft=false --latest`.
-5. Copy the darwin-aarch64 binary to `bin/organise` here (a local, untracked copy). Check `bin/organise --version`. Then bump the submodule pointer in `g/`, commit and push.
+5. Copy the darwin-aarch64 binary to `bin/organise` here (a local, untracked copy). Check `bin/organise --version`. If the `g/` repo still tracks this repo as a submodule, bump its pointer there too.
