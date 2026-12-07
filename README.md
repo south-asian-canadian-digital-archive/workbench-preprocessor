@@ -76,7 +76,7 @@ Do these steps for each batch. Ingest into **test** first. Ingest into **prod** 
    <img src="docs/screenshots/02-files-folder.png" alt="02-files-folder" width="760">
 
 5. **Select the site.** Use ← → to select `test` or `prod`.
-6. **Start the check.** Press Enter. organise reads the sheet and compares it with the site. This can take some minutes the first time.
+6. **Start the check.** Press Enter. For prod, type `prod` and press Enter. organise reads the sheet and compares it with the site. This can take some minutes the first time.
 
    <img src="docs/screenshots/03-checking.png" alt="03-checking" width="760">
 
@@ -96,9 +96,13 @@ Do these steps for each batch. Ingest into **test** first. Ingest into **prod** 
 
    <img src="docs/screenshots/06-tree.png" alt="06-tree" width="760">
 
-9. **Write and ingest.** When no problems remain, the footer shows `w` and `i`. Press `i` to write the bundle and ingest it. For prod, type the site name in full.
+9. **Write the bundle.** When no problems remain, the footer shows `w` and `i`. Press `i`. organise writes the bundle and shows the plan: what the ingest creates, and what is already on the site.
 
    <img src="docs/screenshots/08-ready.png" alt="08-ready" width="760">
+
+   <img src="docs/screenshots/17-plan.png" alt="17-plan" width="760">
+
+   Read the plan. Press `i` again to start the ingest, or Enter to stop.
 
 10. **Wait for the ingest.** The ingest screen shows Workbench's output and a progress bar. Do not close the window. To stop the ingest, press `q`, then `y`.
 
@@ -136,7 +140,7 @@ If the ingest fails, an error panel opens. Press `c` to copy a debug report. Sen
 | `a` | Use all suggestions. |
 | `u` | Items already on the site: update their fields or replace their media. |
 | `c` | Check again. |
-| `w` / `i` | Write / write and ingest. |
+| `w` / `i` | Write the bundle / write it and show the plan. On the plan, `i` starts the ingest. |
 | `Tab`, `h` `l`, `1` `2` `3` | Change the view. |
 | `?` | Show all the keys. |
 | Esc | Go back. |
@@ -164,7 +168,9 @@ You can check the same sheet again after an ingest stops, or to add more items:
 - To change items that are already on the site, press `u`. Select the fields to overwrite from the sheet, or select "Replace their media".
 - The check says how many items are already on the site. organise never creates them again.
 - Press `i` to see what the ingest creates and what it leaves alone. Press `i` again to start.
-- Always check the sheet again before you ingest again. Do not run an old bundle again: `organise ingest` stops if anything that the bundle creates is on the site already.
+- Always check the sheet again before you ingest again. Do not run an old bundle again: `organise ingest` stops with "STOPPED - nothing was ingested" if anything that the bundle creates is on the site already.
+
+<img src="docs/screenshots/16-already-on-site.png" alt="16-already-on-site" width="760">
 
 ### Undo an ingest
 
@@ -174,7 +180,9 @@ After an ingest stops, fails or ends, press `r` on the ingest screen. Select wha
 
 The firewall in front of sacda.ufv.ca blocks some JPEGs (about 1 in 100-200). Before an ingest into prod, organise sends each JPEG to the site one time, without a login, to find the blocked JPEGs. organise saves each blocked JPEG again at high quality into `reencoded/` in the bundle folder, and uploads that copy. The original file does not change. The metadata stays the same. `reencoded/manifest.csv` lists each copy.
 
-If an ingest ends with "Media for ... not created", run `organise repair-media <bundle-folder>`. It finds the failed files, checks them, and writes a small bundle that adds them to their items.
+If an ingest ends with "Media for ... not created", run `organise repair-media <bundle-folder>`. It finds the failed files, checks them, and writes a small bundle that adds them to their items. Then run `organise ingest <bundle-folder>/repair-media`.
+
+To skip the firewall check for one ingest, add `--no-firewall-check`.
 
 ## Commands
 
@@ -182,7 +190,7 @@ If an ingest ends with "Media for ... not created", run `organise repair-media <
 organise                               open the screen
 organise sheet.xlsx --site test        open the screen with this sheet
 organise doctor                        check this computer and each site
-organise ingest <bundle-folder>        ingest a bundle that organise wrote before
+organise ingest <bundle-folder>        show the plan of a bundle, ask y/N, then ingest it
 organise repair-media <bundle-folder>  add media that failed to upload to its items
 ```
 
