@@ -947,7 +947,7 @@ impl App {
             ));
         }
         summary.push(String::new());
-        summary.push("Press i to start the ingest, or Enter to stop here.".into());
+        summary.push("Press i to start the ingest (Workbench checks every step first), or Enter to stop here.".into());
         summary.push(format!("Run later with:  organise ingest \"{}\"", w.dir.display()));
         self.screen = Screen::Written { dir: w.dir.clone(), summary };
         Ok(w.dir)

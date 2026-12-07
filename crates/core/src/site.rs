@@ -80,6 +80,8 @@ pub enum Login {
     /// 403 with good-looking credentials: usually Drupal's flood control.
     Locked,
     NoCredentials(String),
+    /// No answer, or a 5xx: the site is down, so the password wasn't checked.
+    Down(String),
 }
 
 impl Site {
@@ -158,16 +160,25 @@ impl Site {
         r.json().with_context(|| format!("{url} didn't return JSON"))
     }
 
+    /// The site answers at all. A 5xx (Cloudflare's 52x/530 included) means
+    /// the site or its tunnel is down - not a setting or a password problem.
     pub fn reachable(&self) -> Result<()> {
-        self.client
+        let r = self
+            .client
             .get(self.host())
             .send()
             .with_context(|| format!("can't reach {}", self.host()))?;
+        if r.status().is_server_error() {
+            bail!("{} is down: it answered {} - try again later, or ask the site admin", self.host(), r.status());
+        }
         Ok(())
     }
 
     pub fn jsonapi_enabled(&self) -> Result<bool> {
         let r = self.get(&format!("{}/jsonapi", self.host()))?;
+        if r.status().is_server_error() {
+            bail!("{} is down: it answered {} - try again later, or ask the site admin", self.host(), r.status());
+        }
         Ok(r.status().is_success())
     }
 
@@ -258,9 +269,10 @@ impl Site {
                     }
                 }
                 StatusCode::FORBIDDEN => Login::Locked,
+                s if s.is_server_error() => Login::Down(format!("it answered {s}")),
                 _ => Login::BadPassword,
             },
-            Err(_) => Login::BadPassword,
+            Err(e) => Login::Down(format!("{e}")),
         }
     }
 

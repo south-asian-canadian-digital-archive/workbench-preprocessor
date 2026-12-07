@@ -358,7 +358,7 @@ fn help_popup(f: &mut Frame, app: &App, area: Rect) {
             ("s", "use only some rows"),
             ("f", "change the files folder"),
             ("w", "write the bundle"),
-            ("i", "write the bundle and ingest it"),
+            ("i", "write the bundle and show the plan; i again starts the ingest"),
             ("Tab, h / l, 1 2 3", "change the view"),
             ("Esc", "back to the sheets"),
         ],
@@ -399,11 +399,12 @@ fn update_popup(f: &mut Frame, r: &Review, area: Rect) {
         Style::new().fg(Color::DarkGray),
     )));
     let w = area.width.saturating_sub(8).min(96);
-    let h = (lines.len() as u16 + 2).min(area.height);
+    let rows: usize = lines.iter().map(|l| wrapped_rows(l, w.saturating_sub(2) as usize)).sum();
+    let h = (rows as u16 + 2).min(area.height);
     let rect = Rect::new(area.x + (area.width - w) / 2, area.y + area.height.saturating_sub(h) / 3, w, h);
     f.render_widget(Clear, rect);
     f.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" Items already on the site ").border_style(Style::new().fg(Color::Yellow))),
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(Block::bordered().title(" Items already on the site ").border_style(Style::new().fg(Color::Yellow))),
         rect,
     );
 }
@@ -588,6 +589,8 @@ fn findings(f: &mut Frame, app: &App, r: &Review, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(area);
+    // Wide enough for the longest check name ("structure", "vocabulary" ...).
+    let cw = r.report.findings.iter().map(|f| f.check.chars().count()).max().unwrap_or(0).clamp(7, 14) + 1;
     let items: Vec<ListItem> = r
         .entries
         .iter()
@@ -602,7 +605,8 @@ fn findings(f: &mut Frame, app: &App, r: &Review, area: Rect) {
                 ListItem::new(Line::from(vec![
                     Span::styled(m, ms),
                     Span::styled(format!("{:<8}", fd.severity.label()), sev_style(fd.severity)),
-                    Span::styled(format!("{:<8}", fd.check), Style::new().fg(Color::DarkGray)),
+                    // Gray, not DarkGray: still readable on the selected row's DarkGray.
+                    Span::styled(format!("{:<cw$}", fd.check), Style::new().fg(Color::Gray)),
                     Span::raw(loc),
                     Span::raw(fd.message.clone()),
                 ]))
@@ -613,7 +617,7 @@ fn findings(f: &mut Frame, app: &App, r: &Review, area: Rect) {
                 ListItem::new(Line::from(vec![
                     Span::styled(m, ms),
                     Span::styled(format!("{:<8}", if off { "off" } else { "fixed" }), Style::new().fg(Color::Green)),
-                    Span::raw(format!("{:<8}", "")),
+                    Span::raw(format!("{:<cw$}", "")),
                     Span::raw(fix.describe_at(&r.original)),
                 ]))
             }
@@ -634,6 +638,44 @@ fn findings(f: &mut Frame, app: &App, r: &Review, area: Rect) {
     // "> " highlight column + "[x] " box = the first 6 cells toggle.
     app.hits.borrow_mut().push((inner(cols[0]), Hit::Findings { offset: state.offset(), check_cols: 6 }));
     detail(f, app, r, cols[1]);
+}
+
+/// The rows a line takes once word-wrapped to `width` (as
+/// `Wrap { trim: false }` does: whole words, a word longer than the
+/// line broken across rows). Counting characters / width undercounts and
+/// cut the end off long messages.
+fn wrapped_rows(line: &Line, width: usize) -> usize {
+    let width = width.max(1);
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let mut rows = 1;
+    let mut col = 0;
+    // Right after a wrap the space between words is dropped; a leading
+    // indent (empty words before the first one) is kept.
+    let mut after_wrap = false;
+    for (i, word) in text.split(' ').enumerate() {
+        let len = Span::raw(word).width();
+        let mut sep = usize::from(i > 0 && !after_wrap);
+        if col > 0 && col + sep + len > width {
+            rows += 1;
+            col = 0;
+            sep = 0;
+            after_wrap = true;
+        }
+        if len == 0 {
+            col = (col + sep).min(width);
+            continue;
+        }
+        after_wrap = false;
+        let at = col + sep;
+        if at + len <= width {
+            col = at + len;
+        } else {
+            // A word longer than the line is broken across rows.
+            rows += (at + len - 1) / width;
+            col = (at + len - 1) % width + 1;
+        }
+    }
+    rows
 }
 
 /// An action button: `[y] Use "Garba"`, clickable like the key.
@@ -759,7 +801,7 @@ fn detail(f: &mut Frame, app: &App, r: &Review, area: Rect) {
     // Buttons go right under the text (estimated after wrapping), not at the
     // bottom of a tall pane where they're easy to miss.
     let w = body.width.max(1) as usize;
-    let text_h: usize = text.lines.iter().map(|l| l.width().max(1).div_ceil(w)).sum();
+    let text_h: usize = text.lines.iter().map(|l| wrapped_rows(l, w)).sum();
     let text_h = (text_h as u16).min(body.height.saturating_sub(extra));
     let parts = Layout::default()
         .direction(Direction::Vertical)
@@ -922,9 +964,8 @@ fn written(f: &mut Frame, summary: &[String], dir: &std::path::Path, area: Rect)
         Line::from(dir.display().to_string()),
         Line::from(""),
     ];
+    // The summary ends with what to press (i starts the ingest).
     lines.extend(summary.iter().map(|s| Line::from(s.clone())));
-    lines.push(Line::from(""));
-    lines.push(Line::from("Press i to ingest now (Workbench checks every step first), or Enter to finish."));
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(Block::bordered().title(" Done ")), area);
 }
 
@@ -1077,4 +1118,28 @@ fn input_popup(f: &mut Frame, app: &App, area: Rect) {
         .block(Block::bordered().title(title).border_style(Style::new().fg(ACCENT))),
         rect,
     );
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrapped_rows;
+    use ratatui::text::Line;
+
+    #[test]
+    fn counts_word_wrapped_rows() {
+        assert_eq!(wrapped_rows(&Line::from(""), 10), 1);
+        assert_eq!(wrapped_rows(&Line::from("short"), 10), 1);
+        // 17 chars fits 20 by count, and by words too
+        assert_eq!(wrapped_rows(&Line::from("aaaa bbbb cccc dd"), 20), 1);
+        // by count 2 rows (19/10), but words: "aaaaaaa" | "bbbbbbb" | "ccc"
+        assert_eq!(wrapped_rows(&Line::from("aaaaaaa bbbbbbb ccc"), 10), 3);
+        // a 25-char word on width 10: 3 rows
+        assert_eq!(wrapped_rows(&Line::from("x".repeat(25)), 10), 3);
+        assert_eq!(wrapped_rows(&Line::from(format!("ab {}", "x".repeat(25))), 10), 4);
+        // a leading indent counts: " [x] abcd" is 9 wide
+        assert_eq!(wrapped_rows(&Line::from(" [x] abcd"), 9), 1);
+        assert_eq!(wrapped_rows(&Line::from("  [x] abcd"), 9), 2);
+        // wide characters take two cells
+        assert_eq!(wrapped_rows(&Line::from("日本語日本"), 9), 2);
+    }
 }

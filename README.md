@@ -182,7 +182,7 @@ The firewall in front of sacda.ufv.ca blocks some JPEGs (about 1 in 100-200). Be
 
 If an ingest ends with "Media for ... not created", run `organise repair-media <bundle-folder>`. It finds the failed files, checks them, and writes a small bundle that adds them to their items. Then run `organise ingest <bundle-folder>/repair-media`.
 
-To skip the firewall check for one ingest, add `--no-firewall-check`.
+To skip the firewall check for one ingest (or for `repair-media`), add `--no-firewall-check`.
 
 ## Commands
 

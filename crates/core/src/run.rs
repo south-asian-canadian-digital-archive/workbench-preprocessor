@@ -115,9 +115,13 @@ fn guard_duplicates(cfg: &Config, dir: &Path, m: &Manifest, ev: &mut dyn FnMut(E
 
 /// Items an add-media step uploads to that have media by now (another run,
 /// another machine) are taken out of its CSV, so no second copy is uploaded;
-/// the rest go ahead. Fails closed: a node whose media can't be read stops
-/// the run. Returns the steps left with nothing to do.
+/// the rest go ahead. In a bundle that replaces media, the media it deletes
+/// (delete-old-media.csv) are expected: only media other than those count,
+/// and a node left out keeps its old media too (nothing is deleted for an
+/// item that gets no new file). Fails closed: a node whose media can't be
+/// read stops the run. Returns the steps left with nothing to do.
 fn guard_media(cfg: &Config, dir: &Path, m: &Manifest, steps: &[&Step], ev: &mut dyn FnMut(Event)) -> Result<Vec<String>> {
+    use std::collections::{BTreeMap, HashSet};
     let mut per_step: Vec<(String, csv::StringRecord, Vec<csv::StringRecord>, usize)> = Vec::new();
     for s in steps.iter().filter(|s| s.name.starts_with("add-media-")) {
         let p = dir.join(format!("{}.csv", s.name));
@@ -127,15 +131,39 @@ fn guard_media(cfg: &Config, dir: &Path, m: &Manifest, steps: &[&Step], ev: &mut
         let rows: Vec<csv::StringRecord> = r.records().collect::<std::result::Result<_, _>>()?;
         per_step.push((s.name.clone(), h, rows, col));
     }
+    let deletes = steps.iter().any(|s| s.name == crate::bundle::DELETE_OLD_MEDIA);
+    let delete_csv = dir.join(format!("{}.csv", crate::bundle::DELETE_OLD_MEDIA));
+    let replacing: Vec<String> = if deletes {
+        let mut r = csv::ReaderBuilder::new().flexible(true).from_path(&delete_csv).with_context(|| format!("can't read {}", delete_csv.display()))?;
+        let col = r.headers()?.iter().position(|c| c.trim_start_matches('\u{feff}') == "media_id").with_context(|| format!("{} has no media_id column", delete_csv.display()))?;
+        let mut v = Vec::new();
+        for rec in r.records() {
+            let rec = rec?;
+            if let Some(x) = rec.get(col).map(str::trim).filter(|x| !x.is_empty()) {
+                v.push(x.to_string());
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let replacing_set: HashSet<&str> = replacing.iter().map(String::as_str).collect();
     let mut nids: Vec<String> = per_step.iter().flat_map(|(_, _, rows, col)| rows.iter().filter_map(|r| r.get(*col).map(|v| v.trim().to_string()))).filter(|v| !v.is_empty()).collect();
     nids.sort();
     nids.dedup();
     if nids.is_empty() {
         return Ok(vec![]);
     }
-    ev(Event::Line(&format!("Checking that the {} item(s) getting a file still have no media ...", nids.len())));
+    ev(Event::Line(&format!(
+        "Checking that the {} item(s) getting a file have no media {}...",
+        nids.len(),
+        if deletes { "other than the media this bundle replaces " } else { "" }
+    )));
     let site = crate::site::Site::new(cfg, Some(&m.site))?;
-    let mut has: std::collections::BTreeMap<String, usize> = Default::default();
+    // node -> its media that this bundle doesn't replace
+    let mut has: BTreeMap<String, usize> = Default::default();
+    // media of a left-out node that would otherwise be deleted
+    let mut keep_old: HashSet<String> = HashSet::new();
     for nid in &nids {
         if crate::progress::cancelled_here() {
             bail!("stopped before the ingest started");
@@ -143,39 +171,54 @@ fn guard_media(cfg: &Config, dir: &Path, m: &Manifest, steps: &[&Step], ev: &mut
         let media = site
             .media_ids(nid)
             .with_context(|| format!("couldn't read the media of node {nid}, so organise can't make sure it doesn't upload a second copy - nothing was ingested; try again"))?;
-        if !media.is_empty() {
-            has.insert(nid.clone(), media.len());
+        let other = media.iter().filter(|x| !replacing_set.contains(x.as_str())).count();
+        if other > 0 {
+            has.insert(nid.clone(), other);
+            keep_old.extend(media.into_iter().filter(|x| replacing_set.contains(x.as_str())));
         }
     }
     if has.is_empty() {
-        ev(Event::Line("  none of them has media yet"));
+        ev(Event::Line(if deletes { "  none of them has other media" } else { "  none of them has media yet" }));
         return Ok(vec![]);
     }
     let shown: Vec<String> = has.iter().take(8).map(|(n, k)| format!("node {n} ({k} media)")).collect();
     ev(Event::Line(&format!(
-        "  {} of them have media now - left out, so no second copy is uploaded: {}{}",
+        "  {} of them have {}media now - left out, so no second copy is uploaded: {}{}",
         has.len(),
+        if deletes { "other " } else { "" },
         shown.join(", "),
         if has.len() > shown.len() { format!(", +{} more", has.len() - shown.len()) } else { String::new() }
     )));
+    let write = |p: &Path, h: &csv::StringRecord, rows: &[&csv::StringRecord]| -> Result<()> {
+        let tmp = p.with_extension("csv.organise-tmp");
+        let mut w = csv::Writer::from_path(&tmp)?;
+        w.write_record(h)?;
+        for r in rows {
+            w.write_record(*r)?;
+        }
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, p)?;
+        Ok(())
+    };
     let mut empty = Vec::new();
     for (name, h, rows, col) in per_step {
         let keep: Vec<&csv::StringRecord> = rows.iter().filter(|r| !r.get(col).is_some_and(|v| has.contains_key(v.trim()))).collect();
         if keep.len() == rows.len() {
             continue;
         }
-        let p = dir.join(format!("{name}.csv"));
-        let tmp = p.with_extension("csv.organise-tmp");
-        let mut w = csv::Writer::from_path(&tmp)?;
-        w.write_record(&h)?;
-        for r in &keep {
-            w.write_record(*r)?;
-        }
-        w.flush()?;
-        drop(w);
-        std::fs::rename(&tmp, &p)?;
+        write(&dir.join(format!("{name}.csv")), &h, &keep)?;
         if keep.is_empty() {
             empty.push(name);
+        }
+    }
+    if !keep_old.is_empty() {
+        let left: Vec<csv::StringRecord> = replacing.iter().filter(|x| !keep_old.contains(*x)).map(|x| csv::StringRecord::from(vec![x.as_str()])).collect();
+        let refs: Vec<&csv::StringRecord> = left.iter().collect();
+        write(&delete_csv, &csv::StringRecord::from(vec!["media_id"]), &refs)?;
+        ev(Event::Line(&format!("  their old media ({}) is kept: nothing is deleted for an item that gets no new file", keep_old.len())));
+        if left.is_empty() {
+            empty.push(crate::bundle::DELETE_OLD_MEDIA.to_string());
         }
     }
     Ok(empty)
@@ -579,26 +622,25 @@ pub fn run_bundle_with(cfg: &Config, dir: &Path, check_only: bool, ev: &mut dyn 
     // The firewall check (JPEGs only), before anything reaches the site.
     let waf = cfg.waf_reencode(&m.site);
     let skip = SKIP_FIREWALL_CHECK.load(std::sync::atomic::Ordering::Relaxed);
+    // Before anything else reaches the site: no duplicates.
+    if !check_only {
+        guard_duplicates(cfg, dir, &m, ev)?;
+        // Files for items already on the site: if one has media now that this
+        // bundle doesn't replace (an earlier run, another machine), leave it
+        // out - another upload would be a second copy.
+        let empty = guard_media(cfg, dir, &m, &rest, ev)?;
+        rest.retain(|s| !empty.contains(&s.name));
+        if terms.is_empty() && rest.is_empty() {
+            say(ev, "\nNothing left to do - every item that was to get a file has media already.".into());
+            return Ok(());
+        }
+    }
+    // Counted after the guards: rows they left out aren't checked.
     let jpegs = if check_only || skip || waf == crate::config::WafReencode::Off {
         0
     } else {
         crate::waf::uploads(cfg, dir, &m)?.1.iter().filter(|u| crate::waf::is_jpeg(&u.path)).count()
     };
-    // Before anything else reaches the site: no duplicates.
-    if !check_only {
-        guard_duplicates(cfg, dir, &m, ev)?;
-        // Files for items already on the site that had none at the check: if
-        // one has media now (an earlier run, another machine), stop - another
-        // upload would be a second copy. Replacing media is its own choice.
-        if !rest.iter().any(|s| s.name == crate::bundle::DELETE_OLD_MEDIA) {
-            let empty = guard_media(cfg, dir, &m, &rest, ev)?;
-            rest.retain(|s| !empty.contains(&s.name));
-            if terms.is_empty() && rest.is_empty() {
-                say(ev, "\nNothing left to do - every item that was to get a file has media already.".into());
-                return Ok(());
-            }
-        }
-    }
     if waf != crate::config::WafReencode::Off {
         if check_only {
             say(ev, "(the firewall check of the JPEGs runs with the ingest, not with --check-only)".into());
@@ -880,5 +922,84 @@ mod kill_tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let alive = Command::new("kill").args(["-0", &grandchild]).stderr(Stdio::null()).status().unwrap().success();
         assert!(!alive, "the grandchild {grandchild} is still running");
+    }
+}
+
+#[cfg(test)]
+mod guard_media_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// A fake site answering /node/<nid>/media?_format=json from `media`.
+    fn fake(media: Vec<(&'static str, Vec<u32>)>) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                r.read_line(&mut first).unwrap();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                let nid = path.trim_start_matches("/node/").split('/').next().unwrap_or("").to_string();
+                let ids = media.iter().find(|(n, _)| *n == nid).map(|(_, v)| v.clone()).unwrap_or_default();
+                let body = format!("[{}]", ids.iter().map(|i| format!("{{\"mid\":[{{\"value\":{i}}}]}}")).collect::<Vec<_>>().join(","));
+                let mut s = s;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        host
+    }
+
+    fn rows(p: &Path) -> Vec<String> {
+        std::fs::read_to_string(p).unwrap().lines().skip(1).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn leaves_out_items_with_media_and_keeps_replacements_that_are_expected() {
+        let g = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let Ok(mut cfg) = Config::load_from(&g) else { return };
+        // node 10: no media (gets its file); 11: media from another run (left out);
+        // 12: only the media being replaced (goes ahead); 13: the old media plus a
+        // new one (left out, and its old media isn't deleted).
+        let host = fake(vec![("10", vec![]), ("11", vec![500]), ("12", vec![600, 601]), ("13", vec![700, 799])]);
+        let site = cfg.sacda.sites.get_mut("dev").unwrap();
+        site.host = host;
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        std::fs::write(d.join("add-media-image.csv"), "node_id,file\n10,a.jpg\n11,b.jpg\n12,c.jpg\n13,d.jpg\n").unwrap();
+        std::fs::write(d.join("delete-old-media.csv"), "media_id\n600\n601\n700\n").unwrap();
+        let m = Manifest {
+            site: "dev".into(), host: String::new(), source: String::new(), created: String::new(), collections: vec![],
+            components: 0, items: 0, files: 4, new_terms: 0, skipped_rows: 0, unmatched_files: 0, updates: 0, media: 4,
+            steps: vec![],
+        };
+        let add = crate::bundle::Step { name: "add-media-image".into(), config: String::new(), covers: vec![] };
+        let del = crate::bundle::Step { name: crate::bundle::DELETE_OLD_MEDIA.into(), config: String::new(), covers: vec![] };
+
+        // Without a replacement: any media at all leaves the item out.
+        let empty = guard_media(&cfg, d, &m, &[&add], &mut |_| {}).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(rows(&d.join("add-media-image.csv")), ["10,a.jpg"]);
+
+        // With one: only media the bundle doesn't replace counts.
+        std::fs::write(d.join("add-media-image.csv"), "node_id,file\n10,a.jpg\n11,b.jpg\n12,c.jpg\n13,d.jpg\n").unwrap();
+        let empty = guard_media(&cfg, d, &m, &[&add, &del], &mut |_| {}).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(rows(&d.join("add-media-image.csv")), ["10,a.jpg", "12,c.jpg"]);
+        assert_eq!(rows(&d.join("delete-old-media.csv")), ["600", "601"]);
+
+        // Every item left out: both steps have nothing left.
+        std::fs::write(d.join("add-media-image.csv"), "node_id,file\n13,d.jpg\n").unwrap();
+        std::fs::write(d.join("delete-old-media.csv"), "media_id\n700\n").unwrap();
+        let mut empty = guard_media(&cfg, d, &m, &[&add, &del], &mut |_| {}).unwrap();
+        empty.sort();
+        assert_eq!(empty, ["add-media-image", crate::bundle::DELETE_OLD_MEDIA]);
     }
 }

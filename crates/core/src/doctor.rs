@@ -78,7 +78,14 @@ pub fn run(only_site: Option<&str>) -> (Vec<Line>, bool) {
             all_ok &= !is_default;
             continue;
         }
-        let api = site.jsonapi_enabled().unwrap_or(false);
+        let api = match site.jsonapi_enabled() {
+            Ok(x) => x,
+            Err(e) => {
+                out.push(line(if is_default { Some(false) } else { None }, format!("{name}: {e:#}")));
+                all_ok &= !is_default;
+                continue;
+            }
+        };
         let login = site.login();
         let ok = api && login == Login::Ok;
         all_ok &= ok;
@@ -89,6 +96,7 @@ pub fn run(only_site: Option<&str>) -> (Vec<Line>, bool) {
             Login::BadPassword => ", login REFUSED (check the credentials file)",
             Login::Locked => ", login 403 (flood lock? see the precheck note)",
             Login::NoCredentials(_) => ", no credentials",
+            Login::Down(_) => ", login not checked (the site didn't answer)",
         });
         out.push(line(Some(ok), msg));
         if !api {

@@ -40,26 +40,38 @@ pub fn site(s: &mut Session, report: &mut Report) {
         Some(site) => {
             let host = site.host().to_string();
             if let Err(e) = site.reachable() {
-                out.push(Finding::new(Error, "site", format!("{e:#}. Check the internet connection.")));
+                // "... is down: it answered 530": the site, not this computer's connection.
+                let e = format!("{e:#}");
+                let hint = if e.contains(" is down: ") { "" } else { ". Check the internet connection." };
+                out.push(Finding::new(Error, "site", format!("{e}{hint}")));
             } else {
-                match site.jsonapi_enabled() {
+                let api = site.jsonapi_enabled();
+                match &api {
                     Ok(true) => ok = true,
                     Ok(false) => out.push(Finding::new(Error, "site", format!("{host}: {JSONAPI_HELP}"))),
                     Err(e) => out.push(Finding::new(Error, "site", format!("{e:#}"))),
                 }
-                match site.login() {
-                    Login::Ok => out.push(Finding::new(Info, "site", format!("signed in to {host} ({})", s.site_name))),
-                    Login::NoCredentials(f) => out.push(Finding::new(
+                // A site that just failed (down) isn't asked again for the login.
+                let login = if api.is_err() { None } else { Some(site.login()) };
+                match login {
+                    None => {}
+                    Some(Login::Ok) => out.push(Finding::new(Info, "site", format!("signed in to {host} ({})", s.site_name))),
+                    Some(Login::NoCredentials(f)) => out.push(Finding::new(
                         Error,
                         "site",
                         format!("no credentials for {} - put {f} in the g/ folder (ask the SACDA admin)", s.site_name),
                     )),
-                    Login::BadPassword => out.push(Finding::new(
+                    Some(Login::BadPassword) => out.push(Finding::new(
                         Error,
                         "site",
                         format!("{host} didn't accept the username/password in {}", site.cfg.credentials),
                     )),
-                    Login::Locked => out.push(Finding::new(
+                    Some(Login::Down(why)) => out.push(Finding::new(
+                        Error,
+                        "site",
+                        format!("{host} didn't answer the login ({why}) - the site looks down; try again later"),
+                    )),
+                    Some(Login::Locked) => out.push(Finding::new(
                         Error,
                         "site",
                         format!(

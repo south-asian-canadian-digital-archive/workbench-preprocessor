@@ -1018,6 +1018,10 @@ pub fn repair(cfg: &Config, dir: &Path, ev: &mut dyn FnMut(Event)) -> Result<Opt
     };
     fs::write(out.join("bundle.toml"), toml::to_string_pretty(&manifest)?)?;
     say(ev, format!("{} file(s) to add to nodes that have none, in {}", by_node.len(), out.display()));
+    if crate::run::SKIP_FIREWALL_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+        say(ev, "(firewall check skipped: --no-firewall-check - the files are added as they are)".into());
+        return Ok(Some(out));
+    }
     // Checked now even when the site's setting is off: that's what this is for.
     let mode = match cfg.waf_reencode(&m.site) {
         WafReencode::ProbeOnly => WafReencode::ProbeOnly,

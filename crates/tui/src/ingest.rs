@@ -885,7 +885,11 @@ impl Screen {
         let h = over.height.saturating_sub(2).max(5);
         let area = ratatui::layout::Rect { x: over.x + (over.width - w) / 2, y: over.y + 1, width: w, height: h };
         let mut text = vec![Line::from(Span::styled(e.to_string(), Style::new().fg(Color::Red).bold())), Line::from("")];
-        if let Some(s) = self.failed_step() {
+        let step = self.failed_step();
+        // Stopped by organise's own checks (duplicates, firewall) before any
+        // Workbench step: don't blame Workbench.
+        let title = if step.is_some() { " Workbench stopped" } else { " Ingest stopped" };
+        if let Some(s) = step {
             text.push(Line::from(vec![Span::styled("Step: ", Style::new().bold()), Span::raw(format!("{}  (config {})", s.name, self.dir.join(&s.config).display()))]));
             text.push(Line::from(""));
         }
@@ -903,7 +907,7 @@ impl Screen {
         f.render_widget(
             Paragraph::new(text)
                 .wrap(Wrap { trim: false })
-                .block(Block::bordered().title(" Workbench stopped - c copy a debug report · v hide · q close ").border_style(Style::new().fg(Color::Red))),
+                .block(Block::bordered().title(format!("{title} - c copy a debug report · v hide · q close ")).border_style(Style::new().fg(Color::Red))),
             area,
         );
     }
