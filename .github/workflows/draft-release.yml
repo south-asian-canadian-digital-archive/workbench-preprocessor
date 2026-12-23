@@ -161,22 +161,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y upx
 
-      - name: Install UPX (Windows)
-        if: matrix.platform.os == 'windows-latest'
-        shell: pwsh
-        run: choco install upx -y
-
       - name: Compress with UPX (Linux)
         if: matrix.platform.os == 'ubuntu-latest'
         continue-on-error: true
         run: upx --best --lzma "target/${{ matrix.platform.target }}/release/${{ matrix.platform.binary }}"
 
-      - name: Compress with UPX (Windows)
-        if: matrix.platform.os == 'windows-latest'
-        continue-on-error: true
-        shell: pwsh
-        run: upx --best --lzma "target/${{ matrix.platform.target }}/release/${{ matrix.platform.binary }}"
-
+      # Not on Windows: security software distrusts packed exes and can remove them.
       # UPX often breaks Mach-O; skip on macOS.
 
       - name: Strip (Linux)
@@ -315,7 +305,7 @@ jobs:
             - **darwin-aarch64** / **darwin-x86_64** — `.tar.gz`
             - **windows-x86_64** — `.zip`
 
-            Built with release profile (LTO, strip where applicable). Linux/Windows binaries may be UPX-compressed when compression succeeds.
+            Built with release profile (LTO, strip where applicable). The Linux binary may be UPX-compressed. The Windows binary is not compressed.
           NOTES
           } | sed -e 's/^  //' -e "s|__TAG__|$TAG|g" -e "s|__REPO__|$REPO|g" > notes.md
           cat notes.md

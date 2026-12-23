@@ -38,6 +38,7 @@ sacda-tui = { path = "crates/tui" }
 #   crates/tui     sacda-tui: the interactive screen, on top of sacda-core
 [package]
 name = "workbench-preprocessor"
+description = "SACDA organise: turns a metadata sheet into an Islandora Workbench bundle and ingests it"
 version.workspace = true
 edition.workspace = true
 
@@ -55,8 +56,17 @@ sacda-tui.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 
+[build-dependencies]
+winresource = "0.1.34"
+
 [dev-dependencies]
 tempfile.workspace = true
+
+# Shown in the Windows file properties, with the version and description.
+[package.metadata.winresource]
+ProductName = "organise"
+OriginalFilename = "organise.exe"
+CompanyName = "South Asian Canadian Digital Archive"
 
 # Test builds keep only line tables (enough for backtraces): full debug info
 # made target/debug several GB.
