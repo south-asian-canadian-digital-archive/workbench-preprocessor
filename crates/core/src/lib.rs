@@ -16,6 +16,7 @@
 //! - `doctor`     machine + site health check
 //! - `sheets`     Google Sheets history + per-sheet settings (files folder)
 //! - `progress`   progress + cancel handle for a check running elsewhere
+//! - `scrub`      take the string a firewall rule trips on out of a JPEG, same pixels
 //! - `waf`        find the JPEGs the site's firewall blocks, save them again so they pass
 
 pub mod authority;
@@ -35,6 +36,7 @@ pub mod source;
 pub mod subset;
 pub mod suggest;
 pub mod tree;
+pub mod scrub;
 pub mod waf;
 
 /// Write a file whole or not at all: to a temp file beside it, then renamed

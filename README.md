@@ -178,9 +178,9 @@ After an ingest stops, fails or ends, press `r` on the ingest screen. Select wha
 
 ### Files the site firewall blocks
 
-The firewall in front of sacda.ufv.ca blocks some JPEGs (about 1 in 100-200). Before an ingest into prod, organise sends each JPEG to the site one time, without a login, to find the blocked JPEGs. organise saves each blocked JPEG again at high quality into `reencoded/` in the bundle folder, and uploads that copy. The original file does not change. The metadata stays the same. `reencoded/manifest.csv` lists each copy.
+The firewall in front of sacda.ufv.ca blocks some JPEGs (about 1 in 100-200). Before an ingest into prod, organise sends each JPEG to the site one time, without a login, to find the blocked JPEGs. The firewall mistakes some bytes of the image data for a Windows command (`;sc`). organise makes a copy of each blocked JPEG without those bytes in `reencoded/` in the bundle folder, and uploads that copy. The copy has the same pixels and the same metadata: only its compression codes are different. If the firewall also blocks that copy, organise saves the JPEG again at quality 95, 92 or 90. The original file does not change. `reencoded/manifest.csv` lists each copy.
 
-If a JPEG is still blocked at every quality, organise stops and asks before it ingests anything:
+If the firewall blocks all the copies, organise stops and asks before it ingests anything:
 
 - Press `s` to leave out the items with these files and ingest the rest. A compound object is left out with all its parts.
 - Press `q` to stop. Nothing is ingested.

@@ -1401,7 +1401,7 @@ mod tests {
         s.take(Msg::Stage { label: run::FIREWALL_STEP.into(), index: 1, of: 5, total: 9, checking: false });
         s.confirm_stop = true;
         let (reply, answer) = mpsc::channel();
-        let files = (1..=n).map(|i| (format!("photo_{i}.jpg"), "still blocked at quality 95/92/90".into())).collect();
+        let files = (1..=n).map(|i| (format!("photo_{i}.jpg"), "still blocked, also at quality 95/92/90".into())).collect();
         s.take(Msg::Ask { files, reply });
         (s, answer)
     }

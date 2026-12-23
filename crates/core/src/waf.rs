@@ -8,9 +8,11 @@
 //! Before an ingest, every JPEG the bundle uploads is sent once, without
 //! credentials, to the same path Workbench uploads to. Drupal answers 401/403
 //! without saving anything; the firewall answers its own block page. A JPEG
-//! that is blocked is saved again (quality 95, then 92, then 90) into
-//! <bundle>/reencoded/, with all its metadata copied byte for byte, and the
-//! bundle's CSVs point at the copy. The original is never changed and never
+//! that is blocked gets a copy in <bundle>/reencoded/: first the same image with
+//! its compressed data coded another way (`scrub`: not a pixel changes), and
+//! only if that's blocked or can't be done, saved again at quality 95, then 92,
+//! then 90. The metadata is copied byte for byte, except that a thumbnail
+//! holding the pattern is coded another way too. The bundle's CSVs point at the copy. The original is never changed and never
 //! uploaded in its place. When a JPEG is blocked at every quality, whoever runs
 //! the ingest chooses: stop, or leave out the items those files belong to
 //! (blocked-files.csv lists them) and ingest the rest.
@@ -32,8 +34,50 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Qualities tried, in order, for a blocked JPEG.
+/// Qualities tried, in order, for a blocked JPEG that no lossless copy gets through.
 pub const QUALITIES: [u8; 3] = [95, 92, 90];
+
+/// A way to make a copy of a blocked JPEG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preset {
+    /// The same image in other bytes, without the string the firewall blocks.
+    /// The number picks which bytes.
+    Lossless(u64),
+    Quality(u8),
+}
+
+/// In order: nothing lost first. Two lossless ones: a second coding gets past
+/// a rule organise doesn't know, if that rule matched the image data.
+const PRESETS: [Preset; 5] = [Preset::Lossless(0), Preset::Lossless(1), Preset::Quality(QUALITIES[0]), Preset::Quality(QUALITIES[1]), Preset::Quality(QUALITIES[2])];
+
+impl std::fmt::Display for Preset {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Preset::Lossless(_) => write!(f, "lossless"),
+            Preset::Quality(q) => write!(f, "quality {q}"),
+        }
+    }
+}
+
+impl Preset {
+    fn make(self, src: &Path, dst: &Path) -> Result<()> {
+        match self {
+            Preset::Lossless(n) => {
+                let bytes = fs::read(src).with_context(|| format!("can't read {}", src.display()))?;
+                let head = jpeg_head(&bytes)?;
+                if u64::from(head.width) * u64::from(head.height) > MAX_PIXELS {
+                    bail!("{}x{} pixels - too large to copy here", head.width, head.height);
+                }
+                let out = crate::scrub::clean(&bytes, n)?;
+                if let Some(d) = dst.parent() {
+                    fs::create_dir_all(d)?;
+                }
+                fs::write(dst, out).with_context(|| format!("can't write {}", dst.display()))
+            }
+            Preset::Quality(q) => reencode(src, dst, q),
+        }
+    }
+}
 /// Pause between probes: the site has 5 PHP workers, and Traefik lets
 /// "Islandora Workbench" make one request at a time (the probes count too).
 const PAUSE: Duration = Duration::from_millis(300);
@@ -271,7 +315,7 @@ pub fn jpeg_head(b: &[u8]) -> Result<JpegHead> {
 }
 
 /// (width, height, pixel format, pixels).
-fn decode(b: &[u8]) -> Result<(u16, u16, jpeg_decoder::PixelFormat, Vec<u8>)> {
+pub(crate) fn decode(b: &[u8]) -> Result<(u16, u16, jpeg_decoder::PixelFormat, Vec<u8>)> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
         let mut d = jpeg_decoder::Decoder::new(b);
         let px = d.decode()?;
@@ -318,6 +362,8 @@ pub fn reencode(src: &Path, dst: &Path, quality: u8) -> Result<()> {
     }
     enc.encode(&pixels, w, h, color).map_err(|e| anyhow::anyhow!("encoding failed: {e}"))?;
     let out = splice_meta(&out, &head.meta);
+    // Without the string the firewall blocks, where that can be done.
+    let out = crate::scrub::clean(&out, 0).unwrap_or(out);
 
     // Check it: it decodes, same size and colour layout, close to the source.
     let (w2, h2, f2, p2) = decode(&out).context("the re-encoded file doesn't decode")?;
@@ -499,7 +545,8 @@ pub struct Reencoded {
     pub original_md5: String,
     pub reencoded_path: String,
     pub reencoded_md5: String,
-    pub quality: u8,
+    /// "lossless" (the same pixels), or "95", "92", "90".
+    pub quality: String,
     pub support_ids: String,
     pub probed_at: String,
 }
@@ -908,8 +955,14 @@ pub fn prepare(cfg: &Config, dir: &Path, m: &Manifest, mode: WafReencode, scope:
         let mut ids: Vec<String> = id.into_iter().collect();
         let mut done = None;
         let mut why: Option<String> = None;
-        for q in QUALITIES {
-            if let Err(e) = reencode(&u.path, &dst, q) {
+        for q in PRESETS {
+            if let Err(e) = q.make(&u.path, &dst) {
+                if let Preset::Lossless(n) = q {
+                    if n == 0 {
+                        say(ev, format!("  no lossless copy: {e:#}"));
+                    }
+                    continue;
+                }
                 why = Some(format!("couldn't re-encode it: {e:#}"));
                 break;
             }
@@ -926,7 +979,7 @@ pub fn prepare(cfg: &Config, dir: &Path, m: &Manifest, mode: WafReencode, scope:
                     break;
                 }
                 Verdict::Blocked { support_id } => {
-                    say(ev, format!("  quality {q}: still blocked (support ID {})", support_id.as_deref().unwrap_or("none given")));
+                    say(ev, format!("  {q}: still blocked (support ID {})", support_id.as_deref().unwrap_or("none given")));
                     ids.extend(support_id);
                 }
                 Verdict::Unknown(e) => {
@@ -938,13 +991,16 @@ pub fn prepare(cfg: &Config, dir: &Path, m: &Manifest, mode: WafReencode, scope:
         match done {
             Some(q) => {
                 let cell = crate::bundle::csv_path(&dst);
-                say(ev, format!("  quality {q}: passes - {cell}"));
+                say(ev, format!("  {q}: passes - {cell}"));
                 out.reencoded.push(Reencoded {
                     original_path: crate::bundle::csv_path(&u.path),
                     original_md5: md5_file(&u.path)?,
                     reencoded_path: crate::bundle::csv_path(&dst),
                     reencoded_md5: md5_file(&dst)?,
-                    quality: q,
+                    quality: match q {
+                        Preset::Lossless(_) => "lossless".into(),
+                        Preset::Quality(q) => q.to_string(),
+                    },
                     support_ids: ids.join(";"),
                     probed_at,
                 });
@@ -956,7 +1012,7 @@ pub fn prepare(cfg: &Config, dir: &Path, m: &Manifest, mode: WafReencode, scope:
                     Some(why) => format!("blocked, and {why}"),
                     None => {
                         still_blocked += 1;
-                        format!("still blocked at quality {}", QUALITIES.map(|q| q.to_string()).join("/"))
+                        format!("still blocked, also at quality {}", QUALITIES.map(|q| q.to_string()).join("/"))
                     }
                 };
                 say(ev, "  can't be uploaded".into());
@@ -1389,13 +1445,13 @@ mod tests {
             original_md5: md5_file(&src).unwrap(),
             reencoded_path: dst.to_string_lossy().into(),
             reencoded_md5: md5_file(&dst).unwrap(),
-            quality: 95,
+            quality: "lossless".into(),
             support_ids: "abc123456".into(),
             probed_at: utc_now(),
         };
         let p = save_manifest(dir, std::slice::from_ref(&row)).unwrap();
         // Saved again: one row per original, the newest.
-        let newer = Reencoded { quality: 92, ..row.clone() };
+        let newer = Reencoded { quality: "92".into(), ..row.clone() };
         save_manifest(dir, std::slice::from_ref(&newer)).unwrap();
         let text = fs::read_to_string(&p).unwrap();
         assert!(text.starts_with("original_path,original_md5,reencoded_path,reencoded_md5,quality,support_ids,probed_at\n"));
@@ -1557,6 +1613,11 @@ http_max_retries: 2
         assert_eq!(&rows[0][2], cell(&copy));
         assert_eq!(&rows[1][2], cell(&good));
         assert_eq!(&rows[2][2], cell(&tif));
+        // Not a pixel changed, nor the metadata.
+        assert_eq!(out.reencoded[0].quality, "lossless");
+        let (a, b) = (fs::read(&bad).unwrap(), fs::read(&copy).unwrap());
+        assert!(a != b && decode(&a).unwrap() == decode(&b).unwrap());
+        assert_eq!(jpeg_head(&a).unwrap(), jpeg_head(&b).unwrap());
         assert_eq!(out.reencoded[0].support_ids, "4f1c2a9e-7b3d-4e2a-9c51-0d8e6f3a1b27");
         assert!(dir.join(MANIFEST).is_file());
         assert_eq!(out.summary().unwrap(), "1 file(s) re-encoded to get past the site firewall (see reencoded/manifest.csv)");
@@ -1595,11 +1656,22 @@ http_max_retries: 2
         let t = tempfile::tempdir().unwrap();
         let copy = t.path().join("copy.jpg");
         let mut out = vec![md5_file(src).unwrap()];
-        for q in QUALITIES {
-            reencode(src, &copy, q).unwrap();
+        for q in PRESETS {
+            q.make(src, &copy).unwrap();
             out.push(md5_file(&copy).unwrap());
         }
         out
+    }
+
+    /// A blocked lossless copy isn't the end: the qualities come next.
+    #[test]
+    fn falls_back_to_saving_it_again() {
+        let mut f = fixture();
+        let all = hopeless(&f.bad);
+        let (host, _) = fake_site(all[..3].to_vec());
+        f.m.host = host;
+        let (r, asked) = run_check(&f, false);
+        assert_eq!((r.unwrap().reencoded[0].quality.as_str(), asked), ("95", 0));
     }
 
     /// A bundle: item 001 (good), 002 (bad), compound 003 (parts good + bad).
