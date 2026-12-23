@@ -14,6 +14,9 @@ pub fn main(cli: Cli) -> Result<()> {
     if cli.no_firewall_check {
         organise::sacda::run::SKIP_FIREWALL_CHECK.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    if cli.skip_blocked {
+        organise::sacda::run::SKIP_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     match cli.command {
         Some(Command::Doctor { site }) => {
             if !doctor::print(site.as_deref()) {
@@ -39,10 +42,17 @@ pub fn main(cli: Cli) -> Result<()> {
         }
         Some(Command::RepairMedia { bundle }) => {
             let cfg = Config::load(g)?;
-            let out = organise::sacda::waf::repair(&cfg, Path::new(&bundle), &mut |e| {
-                if let organise::sacda::run::Event::Line(l) = e {
-                    println!("{l}");
+            use organise::sacda::run::Event;
+            let out = organise::sacda::waf::repair(&cfg, Path::new(&bundle), &mut |e| match e {
+                Event::Line(l) => println!("{l}"),
+                Event::CantUpload { files, skip } if std::io::stdin().is_terminal() => {
+                    println!("\nThese files can't get past the site firewall:");
+                    for f in files {
+                        println!("  {}: {} (support IDs {})", f.cell, f.why, if f.support_ids.is_empty() { "none given".into() } else { f.support_ids.join(", ") });
+                    }
+                    skip.set(ask_yes("Leave them out and repair the rest?").unwrap_or(false));
                 }
+                _ => {}
             })?;
             if let Some(out) = out {
                 println!("\nTo add them: organise ingest \"{}\"", out.display());
@@ -201,12 +211,16 @@ fn bundle_age(created: &str) -> String {
     }
 }
 
-fn confirm_yes(site: &str) -> Result<()> {
-    print!("Ingest into {site}? [y/N] ");
+fn ask_yes(question: &str) -> Result<bool> {
+    print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
-    if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+fn confirm_yes(site: &str) -> Result<()> {
+    if !ask_yes(&format!("Ingest into {site}?"))? {
         bail!("not started");
     }
     Ok(())

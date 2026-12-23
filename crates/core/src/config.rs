@@ -310,6 +310,19 @@ impl Config {
         })
     }
 
+    /// A config with one site, "dev", at `host`: for tests, which mustn't need g/
+    /// (a test that returns early without it passes without testing anything).
+    #[cfg(test)]
+    pub(crate) fn for_tests(g_root: &Path, host: &str) -> Self {
+        let sacda = format!("default_site = 'dev'\n[sites.dev]\nhost = '{host}'\ncredentials = 'none.yml'\n");
+        Self {
+            g_root: g_root.to_path_buf(),
+            sacda: toml::from_str(&sacda).unwrap(),
+            schema: Schema { content_types: BTreeMap::new(), media_types: BTreeMap::new() },
+            protected_vocabularies: vec![],
+        }
+    }
+
     pub fn site(&self, name: Option<&str>) -> Result<(String, SiteCfg)> {
         let name = name.unwrap_or(&self.sacda.default_site);
         match self.sacda.sites.get(name) {

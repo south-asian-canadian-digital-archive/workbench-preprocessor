@@ -180,6 +180,13 @@ After an ingest stops, fails or ends, press `r` on the ingest screen. Select wha
 
 The firewall in front of sacda.ufv.ca blocks some JPEGs (about 1 in 100-200). Before an ingest into prod, organise sends each JPEG to the site one time, without a login, to find the blocked JPEGs. organise saves each blocked JPEG again at high quality into `reencoded/` in the bundle folder, and uploads that copy. The original file does not change. The metadata stays the same. `reencoded/manifest.csv` lists each copy.
 
+If a JPEG is still blocked at every quality, organise stops and asks before it ingests anything:
+
+- Press `s` to leave out the items with these files and ingest the rest. A compound object is left out with all its parts.
+- Press `q` to stop. Nothing is ingested.
+
+`blocked-files.csv` in the bundle folder lists the files and their support IDs. Give the support IDs to UFV IT to ask for a firewall exclusion. To add the items later, check the sheet again. To leave the files out without a question, add `--skip-blocked`.
+
 If an ingest ends with "Media for ... not created", run `organise repair-media <bundle-folder>`. It finds the failed files, checks them, and writes a small bundle that adds them to their items. Then run `organise ingest <bundle-folder>/repair-media`.
 
 To skip the firewall check for one ingest (or for `repair-media`), add `--no-firewall-check`.

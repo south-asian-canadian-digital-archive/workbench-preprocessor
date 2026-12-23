@@ -11,7 +11,9 @@
 //! that is blocked is saved again (quality 95, then 92, then 90) into
 //! <bundle>/reencoded/, with all its metadata copied byte for byte, and the
 //! bundle's CSVs point at the copy. The original is never changed and never
-//! uploaded in its place.
+//! uploaded in its place. When a JPEG is blocked at every quality, whoever runs
+//! the ingest chooses: stop, or leave out the items those files belong to
+//! (blocked-files.csv lists them) and ingest the rest.
 //!
 //! Only JPEGs are probed before an ingest: they are the only files organise
 //! can fix, and probing means sending the whole file (the firewall matches
@@ -622,6 +624,157 @@ pub struct Outcome {
     /// (file, support ID) blocked and left as it is (not a JPEG, or probe-only).
     pub blocked: Vec<(String, Option<String>)>,
     pub unknown: Vec<(String, String)>,
+    /// What was taken out of the bundle because its file can't be uploaded.
+    pub left_out: Option<LeftOut>,
+}
+
+/// A file that can't get past the firewall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CantUpload {
+    /// The CSV's `file` cell.
+    pub cell: String,
+    /// Why ("still blocked at quality 95/92/90").
+    pub why: String,
+    pub support_ids: Vec<String>,
+}
+
+/// What `leave_out` took out of the bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub items: usize,
+    /// The list of them (blocked-files.csv).
+    pub list: PathBuf,
+    /// Steps left with nothing to do.
+    pub empty: Vec<String>,
+}
+
+impl LeftOut {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} item(s) left out: the site firewall blocks their files - see {}. To add them later, check the sheet again",
+            self.items,
+            self.list.display()
+        )
+    }
+}
+
+/// The items left out because of a blocked file, in the bundle folder.
+pub const BLOCKED: &str = "blocked-files.csv";
+
+/// One row of blocked-files.csv.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct BlockedRow {
+    /// The row's identifier, or the node ID for an item already on the site.
+    identifier: String,
+    file: String,
+    organise_reason: String,
+    support_ids: String,
+}
+
+/// Take the items with these files out of the bundle. An item goes whole: a
+/// compound object without one of its parts would be on the site from then on,
+/// and the part would never be added. An item already on the site that gets no
+/// new file keeps its old media. Everything is read before anything is written,
+/// so a failure leaves the bundle as it was.
+fn leave_out(cfg: &Config, dir: &Path, m: &Manifest, csvs: &[PathBuf], cant: &[CantUpload]) -> Result<LeftOut> {
+    use crate::rollback::yaml_value;
+    use std::collections::{BTreeSet, HashSet};
+    let blocked: HashMap<&str, &CantUpload> = cant.iter().map(|c| (c.cell.as_str(), c)).collect();
+    let mut writes: Vec<(PathBuf, csv::StringRecord, Vec<csv::StringRecord>)> = Vec::new();
+    let mut list: Vec<BlockedRow> = Vec::new();
+    let mut nodes: BTreeSet<String> = BTreeSet::new();
+    let mut items = 0;
+    for p in csvs {
+        let mut r = csv::Reader::from_path(p).with_context(|| format!("reading {}", p.display()))?;
+        let h = r.headers()?.clone();
+        let rows: Vec<csv::StringRecord> = r.records().collect::<std::result::Result<_, _>>()?;
+        let col = |name: &str| h.iter().position(|c| c == name);
+        let get = |rec: &csv::StringRecord, c: Option<usize>| c.and_then(|c| rec.get(c)).unwrap_or("").trim().to_string();
+        let (file, node, parent) = (col("file"), col("node_id"), col("parent_id"));
+        let key = node.or(col("id")).with_context(|| format!("{} has neither node_id nor id", p.display()))?;
+        let ids: HashSet<String> = rows.iter().map(|r| get(r, Some(key))).collect();
+        // The item a row belongs to: its parent when that's a row here too (a
+        // compound object), else itself (the parent is a collection or series).
+        let item_of = |rec: &csv::StringRecord| {
+            let up = get(rec, parent);
+            if !up.is_empty() && ids.contains(&up) { up } else { get(rec, Some(key)) }
+        };
+        let out: BTreeSet<String> = rows.iter().filter(|r| blocked.contains_key(get(r, file).as_str())).map(&item_of).collect();
+        if out.is_empty() {
+            continue;
+        }
+        items += out.len();
+        if node.is_some() {
+            nodes.extend(out.iter().cloned());
+        }
+        let (gone, keep): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| out.contains(&item_of(r)));
+        for r in &gone {
+            let cell = get(r, file);
+            if cell.is_empty() {
+                continue;
+            }
+            let (why, ids) = match blocked.get(cell.as_str()) {
+                Some(c) => (c.why.clone(), c.support_ids.join(";")),
+                None => (format!("another file of {} is blocked", item_of(r)), String::new()),
+            };
+            list.push(BlockedRow { identifier: get(r, Some(key)), file: cell, organise_reason: why, support_ids: ids });
+        }
+        writes.push((p.clone(), h, keep));
+    }
+
+    // Steps with nothing left to do.
+    let csv_of = |config: &str| fs::read_to_string(dir.join(config)).ok().and_then(|t| yaml_value(&t, "input_csv")).map(|c| dir.join(c));
+    let emptied = |config: &str| csv_of(config).is_some_and(|c| writes.iter().any(|(p, _, keep)| *p == c && keep.is_empty()));
+    let mut empty = Vec::new();
+    for s in &m.steps {
+        if s.covers.iter().any(|c| emptied(&format!("{c}.config.yml"))) {
+            bail!("every new item in this bundle has a file that can't be uploaded, so only empty collections would be made - nothing was ingested");
+        }
+        if emptied(&s.config) {
+            empty.push(s.name.clone());
+        }
+    }
+
+    // Replacing media: nothing is deleted for an item that gets no new file.
+    if !nodes.is_empty() && m.steps.iter().any(|s| s.name == crate::bundle::DELETE_OLD_MEDIA) {
+        let site = crate::site::Site::new(cfg, Some(&m.site))?;
+        let mut keep_old: HashSet<String> = HashSet::new();
+        for nid in &nodes {
+            keep_old.extend(site.media_ids(nid).with_context(|| {
+                format!("couldn't read the media of node {nid}, so organise can't make sure its old media is kept - nothing was ingested; try again")
+            })?);
+        }
+        let p = dir.join(format!("{}.csv", crate::bundle::DELETE_OLD_MEDIA));
+        let mut r = csv::Reader::from_path(&p).with_context(|| format!("reading {}", p.display()))?;
+        let h = r.headers()?.clone();
+        let c = h.iter().position(|c| c == "media_id").with_context(|| format!("{} has no media_id column", p.display()))?;
+        let rows: Vec<csv::StringRecord> = r.records().collect::<std::result::Result<_, _>>()?;
+        let keep: Vec<_> = rows.into_iter().filter(|r| !keep_old.contains(r.get(c).unwrap_or("").trim())).collect();
+        if keep.is_empty() {
+            empty.push(crate::bundle::DELETE_OLD_MEDIA.to_string());
+        }
+        // First: a crash between the writes must never leave a deletion without its upload.
+        writes.insert(0, (p, h, keep));
+    }
+
+    // Added to what an earlier run of this bundle left out.
+    let list_path = dir.join(BLOCKED);
+    let mut all: BTreeMap<(String, String), BlockedRow> = BTreeMap::new();
+    if let Ok(mut r) = csv::Reader::from_path(&list_path) {
+        for row in r.deserialize::<BlockedRow>().flatten() {
+            all.insert((row.identifier.clone(), row.file.clone()), row);
+        }
+    }
+    all.extend(list.into_iter().map(|row| ((row.identifier.clone(), row.file.clone()), row)));
+    let mut w = csv::Writer::from_path(&list_path).with_context(|| format!("writing {}", list_path.display()))?;
+    for row in all.values() {
+        w.serialize(row)?;
+    }
+    w.flush()?;
+    for (p, h, keep) in &writes {
+        crate::run::replace_csv(p, h, &keep.iter().collect::<Vec<_>>())?;
+    }
+    Ok(LeftOut { items, list: list_path, empty })
 }
 
 impl Outcome {
@@ -640,9 +793,10 @@ pub enum Scope {
 }
 
 /// Probe the bundle's files; in `Auto` mode re-encode the blocked JPEGs and
-/// point the CSVs at the copies. Fails (before anything is ingested) when a
-/// JPEG stays blocked at every quality, or - in `ProbeOnly` mode - when any
-/// file is blocked.
+/// point the CSVs at the copies. When a JPEG stays blocked at every quality (in
+/// `ProbeOnly` mode: when any file is blocked), `Event::CantUpload` asks
+/// whether to leave those items out (`--skip-blocked` answers yes); if not,
+/// this fails before anything is ingested.
 pub fn prepare(cfg: &Config, dir: &Path, m: &Manifest, mode: WafReencode, scope: Scope, ev: &mut dyn FnMut(Event)) -> Result<Outcome> {
     let (csvs, files) = uploads(cfg, dir, m)?;
     let files: Vec<Upload> = files.into_iter().filter(|u| scope == Scope::All || is_jpeg(&u.path)).collect();
@@ -661,8 +815,7 @@ pub fn prepare(cfg: &Config, dir: &Path, m: &Manifest, mode: WafReencode, scope:
     let copies = dir.join("reencoded");
     let base = common_parent(&files.iter().filter(|u| !u.path.starts_with(&copies)).map(|u| u.path.as_path()).collect::<Vec<_>>());
     let mut swap: HashMap<String, String> = HashMap::new();
-    // (file, why it can't be uploaded)
-    let mut failed: Vec<String> = Vec::new();
+    let mut failed: Vec<CantUpload> = Vec::new();
     let mut still_blocked = 0;
     let stopped = || anyhow::anyhow!("stopped during the firewall check; nothing was ingested");
     // Files that passed before on this site (md5 and size): not sent again.
@@ -701,6 +854,10 @@ pub fn prepare(cfg: &Config, dir: &Path, m: &Manifest, mode: WafReencode, scope:
         sent += 1;
         let probed_at = utc_now();
         let verdict = prober.probe(&u.path, &u.cell, &u.media_type, &u.field);
+        // A stop during the probe reads as "no answer": it isn't one.
+        if crate::progress::cancelled_here() {
+            return Err(stopped());
+        }
         out.probed += 1;
         ev(Event::Record);
         if matches!(verdict, Verdict::Unknown(_)) {
@@ -759,7 +916,11 @@ pub fn prepare(cfg: &Config, dir: &Path, m: &Manifest, mode: WafReencode, scope:
             if !crate::progress::sleep(PAUSE) {
                 return Err(stopped());
             }
-            match prober.probe(&dst, &u.cell, &u.media_type, &u.field) {
+            let verdict = prober.probe(&dst, &u.cell, &u.media_type, &u.field);
+            if crate::progress::cancelled_here() {
+                return Err(stopped());
+            }
+            match verdict {
                 Verdict::Passed { .. } => {
                     done = Some(q);
                     break;
@@ -791,14 +952,15 @@ pub fn prepare(cfg: &Config, dir: &Path, m: &Manifest, mode: WafReencode, scope:
             }
             None => {
                 let _ = fs::remove_file(&dst);
-                let ids = if ids.is_empty() { "none given".into() } else { ids.join(", ") };
-                match why {
-                    Some(why) => failed.push(format!("{}: blocked (support ID {ids}), and {why}", u.cell)),
+                let why = match why {
+                    Some(why) => format!("blocked, and {why}"),
                     None => {
                         still_blocked += 1;
-                        failed.push(format!("{}: still blocked at quality {} (support IDs {ids})", u.cell, QUALITIES.map(|q| q.to_string()).join("/")));
+                        format!("still blocked at quality {}", QUALITIES.map(|q| q.to_string()).join("/"))
                     }
-                }
+                };
+                say(ev, "  can't be uploaded".into());
+                failed.push(CantUpload { cell: u.cell.clone(), why, support_ids: ids });
             }
         }
     }
@@ -807,18 +969,37 @@ pub fn prepare(cfg: &Config, dir: &Path, m: &Manifest, mode: WafReencode, scope:
         rewrite_csvs(&csvs, &swap)?;
         say(ev, format!("{} - {}", out.summary().unwrap_or_default(), p.display()));
     }
+    if mode == WafReencode::ProbeOnly {
+        failed.extend(out.blocked.iter().map(|(cell, id)| CantUpload {
+            cell: cell.clone(),
+            why: "blocked, and not re-encoded (probe-only)".into(),
+            support_ids: id.iter().cloned().collect(),
+        }));
+    }
     if !failed.is_empty() {
-        bail!(
-            "{} blocked JPEG(s) can't be uploaded: {} - nothing was ingested, and the originals are never uploaded instead.{}",
-            failed.len(),
-            failed.join("; "),
-            if still_blocked > 0 { " Ask UFV IT for a firewall exclusion, quoting the support IDs." } else { "" }
-        );
+        let skip = std::cell::Cell::new(crate::run::SKIP_BLOCKED.load(std::sync::atomic::Ordering::Relaxed));
+        if !skip.get() {
+            ev(Event::CantUpload { files: &failed, skip: &skip });
+        }
+        if crate::progress::cancelled_here() {
+            return Err(stopped());
+        }
+        if !skip.get() {
+            let shown: Vec<String> = failed.iter().take(8).map(|f| format!("{}: {}", f.cell, f.why)).collect();
+            bail!(
+                "nothing was ingested: {} blocked file(s) can't be uploaded, and the originals are never uploaded instead. To leave them out and ingest the rest, start the ingest again and press s, or add --skip-blocked.{} Files: {}{}",
+                failed.len(),
+                if still_blocked > 0 { " To get them in, ask UFV IT for a firewall exclusion and quote the support IDs (listed in the output)." } else { "" },
+                shown.join("; "),
+                if failed.len() > shown.len() { format!("; +{} more", failed.len() - shown.len()) } else { String::new() }
+            );
+        }
+        let left = leave_out(cfg, dir, m, &csvs, &failed)?;
+        say(ev, left.summary());
+        ev(Event::LeftOut(&left));
+        out.left_out = Some(left);
     }
-    if mode == WafReencode::ProbeOnly && !out.blocked.is_empty() {
-        bail!("probe-only: the site firewall blocks {} file(s) (listed above) - nothing was ingested", out.blocked.len());
-    }
-    if out.blocked.is_empty() && out.reencoded.is_empty() {
+    if out.blocked.is_empty() && out.reencoded.is_empty() && out.left_out.is_none() {
         let skipped = files.len() - out.probed;
         say(ev, format!("  all pass ({} sent{})", out.probed, if skipped > 0 { format!(", {skipped} passed before and not sent again") } else { String::new() }));
     }
@@ -1000,7 +1181,7 @@ pub fn repair(cfg: &Config, dir: &Path, ev: &mut dyn FnMut(Event)) -> Result<Opt
         )?;
         steps.push(crate::bundle::Step { name: name.clone(), config: format!("{name}.config.yml"), covers: vec![] });
     }
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         site: m.site.clone(),
         host: m.host.clone(),
         source: m.source.clone(),
@@ -1027,7 +1208,17 @@ pub fn repair(cfg: &Config, dir: &Path, ev: &mut dyn FnMut(Event)) -> Result<Opt
         WafReencode::ProbeOnly => WafReencode::ProbeOnly,
         _ => WafReencode::Auto,
     };
-    prepare(cfg, &out, &manifest, mode, Scope::All, ev)?;
+    if let Some(left) = prepare(cfg, &out, &manifest, mode, Scope::All, ev)?.left_out {
+        manifest.steps.retain(|s| !left.empty.contains(&s.name));
+        manifest.files -= left.items.min(manifest.files);
+        manifest.media = manifest.files;
+        if manifest.steps.is_empty() {
+            let _ = fs::remove_file(out.join("bundle.toml"));
+            say(ev, "No files left to add.".into());
+            return Ok(None);
+        }
+        fs::write(out.join("bundle.toml"), toml::to_string_pretty(&manifest)?)?;
+    }
     Ok(Some(out))
 }
 
@@ -1257,7 +1448,7 @@ x - INFO - Media for \"/a/5.jpg\" created and added to https://x/node/9.
     }
 
     /// A fake firewall on localhost: blocks bodies whose md5 is in `blocked`,
-    /// answers like Drupal (403 + x-envoy-upstream-service-time) otherwise.
+    /// says node N has media N0, and answers like Drupal (403 + x-envoy-upstream-service-time) otherwise.
     fn fake_site(blocked: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1287,7 +1478,10 @@ x - INFO - Media for \"/a/5.jpg\" created and added to https://x/node/9.
                 let sum: String = Md5::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
                 log.lock().unwrap().push(first.split_whitespace().nth(1).unwrap_or("").to_string());
                 let mut s = s;
-                if blocked.contains(&sum) {
+                if let Some(nid) = first.strip_prefix("GET /node/").and_then(|r| r.split('/').next()) {
+                    let body = format!("[{{\"mid\":[{{\"value\":{nid}0}}]}}]");
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                } else if blocked.contains(&sum) {
                     let _ = write!(s, "HTTP/1.1 200 OK
 server: volt-adc
 content-type: text/html
@@ -1311,12 +1505,8 @@ connection: close
 
     #[test]
     fn prepare_reencodes_only_the_blocked_jpeg_and_points_the_bundle_at_it() {
-        let g = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-        let Ok(mut cfg) = Config::load_from(&g) else { return };
         let t = tempfile::tempdir().unwrap();
         let dir = t.path();
-        // The per-site cache of passed files goes under g/logs: a scratch g/ here.
-        cfg.g_root = dir.join("g");
         let access = dir.join("access");
         fs::create_dir_all(access.join("box")).unwrap();
         let bad = access.join("box/2024_19_38_005.jpg");
@@ -1326,6 +1516,8 @@ connection: close
         sample(&good, jpeg_encoder::SamplingFactor::F_1_1);
         fs::write(&tif, b"II* big archival tiff").unwrap();
         let (host, seen) = fake_site(vec![md5_file(&bad).unwrap(), md5_file(&tif).unwrap()]);
+        // The per-site cache of passed files goes under g/logs: a scratch g/ here.
+        let cfg = Config::for_tests(&dir.join("g"), &host);
         let cell = |p: &Path| crate::bundle::csv_path(p);
         fs::write(
             dir.join("items.csv"),
@@ -1395,6 +1587,152 @@ http_max_retries: 2
         let out = prepare(&cfg, dir, &m, WafReencode::Auto, Scope::All, &mut |_| {}).unwrap();
         assert_eq!(out.blocked.len(), 1);
         assert!(out.reencoded.is_empty());
+    }
+
+    /// The md5s of a JPEG and of every copy organise would make of it: blocking
+    /// them all is a file that can't be uploaded at any quality.
+    fn hopeless(src: &Path) -> Vec<String> {
+        let t = tempfile::tempdir().unwrap();
+        let copy = t.path().join("copy.jpg");
+        let mut out = vec![md5_file(src).unwrap()];
+        for q in QUALITIES {
+            reencode(src, &copy, q).unwrap();
+            out.push(md5_file(&copy).unwrap());
+        }
+        out
+    }
+
+    /// A bundle: item 001 (good), 002 (bad), compound 003 (parts good + bad).
+    struct Fixture {
+        _t: tempfile::TempDir,
+        dir: PathBuf,
+        cfg: Config,
+        m: Manifest,
+        bad: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().to_path_buf();
+        let (good, bad) = (dir.join("access/good.jpg"), dir.join("access/bad.jpg"));
+        fs::create_dir_all(dir.join("access")).unwrap();
+        sample(&good, jpeg_encoder::SamplingFactor::F_1_1);
+        sample(&bad, jpeg_encoder::SamplingFactor::F_2_2);
+        let (host, _) = fake_site(hopeless(&bad));
+        let (g, b) = (crate::bundle::csv_path(&good), crate::bundle::csv_path(&bad));
+        fs::write(
+            dir.join("items.csv"),
+            format!("id,parent_id,title,file\n001,S1,a,{g}\n002,S1,\"b, c\",{b}\n003,S1,comp,\n003-01,003,p1,{g}\n003-02,003,p2,{b}\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("items.config.yml"), "task: create\ninput_csv: items.csv\n").unwrap();
+        let cfg = Config::for_tests(&dir.join("g"), &host);
+        let m = Manifest {
+            site: "dev".into(), host, source: String::new(), created: String::new(), collections: vec![],
+            components: 0, items: 3, files: 4, new_terms: 0, skipped_rows: 0, unmatched_files: 0, updates: 0, media: 0,
+            steps: vec![crate::bundle::Step { name: "items".into(), config: "items.config.yml".into(), covers: vec![] }],
+        };
+        Fixture { _t: t, dir, cfg, m, bad }
+    }
+
+    fn run_check(f: &Fixture, answer: bool) -> (Result<Outcome>, usize) {
+        let mut asked = 0;
+        let r = prepare(&f.cfg, &f.dir, &f.m, WafReencode::Auto, Scope::Jpegs, &mut |e| {
+            if let Event::CantUpload { files, skip } = e {
+                asked += files.len();
+                skip.set(answer);
+            }
+        });
+        (r, asked)
+    }
+
+    #[test]
+    fn stopping_leaves_the_bundle_as_it_was() {
+        let f = fixture();
+        let before = fs::read_to_string(f.dir.join("items.csv")).unwrap();
+        let (r, asked) = run_check(&f, false);
+        let e = format!("{:#}", r.unwrap_err());
+        assert_eq!(asked, 1);
+        assert!(e.contains("nothing was ingested") && e.contains("--skip-blocked") && e.contains("bad.jpg"), "{e}");
+        assert_eq!(fs::read_to_string(f.dir.join("items.csv")).unwrap(), before);
+        assert!(!f.dir.join(BLOCKED).exists());
+    }
+
+    #[test]
+    fn skipping_takes_whole_items_out_and_lists_them() {
+        let f = fixture();
+        let original = md5_file(&f.bad).unwrap();
+        let left = run_check(&f, true).0.unwrap().left_out.unwrap();
+        assert_eq!((left.items, left.empty.len()), (2, 0));
+        let ids: Vec<String> = csv::Reader::from_path(f.dir.join("items.csv")).unwrap().records().map(|r| r.unwrap()[0].to_string()).collect();
+        // The compound object goes with all its parts, never half of it.
+        assert_eq!(ids, ["001"]);
+        let list: Vec<BlockedRow> = csv::Reader::from_path(&left.list).unwrap().deserialize().map(|r| r.unwrap()).collect();
+        let ids: Vec<&str> = list.iter().map(|r| r.identifier.as_str()).collect();
+        assert_eq!(ids, ["002", "003-01", "003-02"]);
+        assert!(list[0].organise_reason.contains("95/92/90") && list[0].support_ids.contains("4f1c2a9e"), "{:?}", list[0]);
+        assert_eq!(list[1].organise_reason, "another file of 003 is blocked");
+        assert_eq!(md5_file(&f.bad).unwrap(), original);
+        assert!(!f.dir.join("reencoded/bad.jpg").exists());
+        // Again: nothing left to ask about, and the list is kept.
+        let (r, asked) = run_check(&f, false);
+        assert!(r.unwrap().left_out.is_none() && asked == 0);
+        assert!(left.list.is_file());
+    }
+
+    #[test]
+    fn skipping_everything_drops_the_step_but_never_makes_empty_collections() {
+        let mut f = fixture();
+        let b = crate::bundle::csv_path(&f.bad);
+        let csv = format!("id,parent_id,title,file\n002,S1,b,{b}\n");
+        fs::write(f.dir.join("items.csv"), &csv).unwrap();
+        fs::write(f.dir.join("components.config.yml"), "task: create\ninput_csv: components.csv\n").unwrap();
+        fs::write(f.dir.join("components.csv"), "id,title\nS1,Series\n").unwrap();
+        let items = f.m.steps.clone();
+        f.m.steps = vec![crate::bundle::Step { name: "components".into(), config: "components.config.yml".into(), covers: vec!["items".into()] }];
+        let e = format!("{:#}", run_check(&f, true).0.unwrap_err());
+        assert!(e.contains("only empty collections"), "{e}");
+        assert_eq!(fs::read_to_string(f.dir.join("items.csv")).unwrap(), csv);
+        f.m.steps = items;
+        assert_eq!(run_check(&f, true).0.unwrap().left_out.unwrap().empty, ["items"]);
+    }
+
+    #[test]
+    fn an_item_that_gets_no_new_file_keeps_its_old_media() {
+        let mut f = fixture();
+        let (g, b) = (f.dir.join("access/good.jpg"), crate::bundle::csv_path(&f.bad));
+        fs::write(f.dir.join("add-media-image.csv"), format!("node_id,file\n60,{}\n70,{b}\n", crate::bundle::csv_path(&g))).unwrap();
+        fs::write(f.dir.join("add-media-image.config.yml"), "task: add_media\nmedia_type: image\ninput_csv: add-media-image.csv\n").unwrap();
+        fs::write(f.dir.join("delete-old-media.csv"), "media_id\n600\n700\n").unwrap();
+        fs::write(f.dir.join("delete-old-media.config.yml"), "task: delete_media\ninput_csv: delete-old-media.csv\n").unwrap();
+        f.m.steps = ["add-media-image", crate::bundle::DELETE_OLD_MEDIA]
+            .map(|n| crate::bundle::Step { name: n.into(), config: format!("{n}.config.yml"), covers: vec![] })
+            .to_vec();
+        let left = run_check(&f, true).0.unwrap().left_out.unwrap();
+        assert_eq!((left.items, left.empty.len()), (1, 0));
+        assert_eq!(fs::read_to_string(f.dir.join("delete-old-media.csv")).unwrap(), "media_id\n600\n");
+        assert!(!fs::read_to_string(f.dir.join("add-media-image.csv")).unwrap().contains("70,"));
+    }
+
+    /// Stopped while the last file was being sent: that's a stop, not "no
+    /// answer - uploading it as it is".
+    #[test]
+    fn a_stop_during_the_last_probe_stops_the_ingest() {
+        let f = fixture();
+        let job = std::sync::Arc::new(crate::progress::Progress::default());
+        let _g = crate::progress::enter(job.clone());
+        let mut m = f.m.clone();
+        // Never answers: the probe is waiting to try again when the stop comes.
+        m.host = "http://127.0.0.1:1".into();
+        let b = crate::bundle::csv_path(&f.bad);
+        fs::write(f.dir.join("items.csv"), format!("id,parent_id,title,file\n002,S1,b,{b}\n")).unwrap();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            job.cancel();
+        });
+        let e = prepare(&f.cfg, &f.dir, &m, WafReencode::Auto, Scope::Jpegs, &mut |_| {}).unwrap_err();
+        stopper.join().unwrap();
+        assert!(format!("{e:#}").contains("stopped during the firewall check"), "{e:#}");
     }
 
     #[test]

@@ -30,7 +30,19 @@ enum Msg {
     Created(sacda::rollback::Created),
     RolledBack(Result<(), String>),
     Checksums { matched: usize, mismatched: usize, algorithm: String, file: PathBuf },
+    /// Files that can't be uploaded: skip them (true) or stop (false)?
+    Ask { files: Vec<(String, String)>, reply: mpsc::Sender<bool> },
+    LeftOut(sacda::waf::LeftOut),
     Done(Result<(), String>),
+}
+
+/// The question about files the site's firewall blocks; the ingest waits for the answer.
+struct Ask {
+    /// (file name, why it can't be uploaded)
+    files: Vec<(String, String)>,
+    reply: mpsc::Sender<bool>,
+    /// Rows of the list scrolled past.
+    from: usize,
 }
 
 /// `organise ingest`, the screen's `i`, and `--ingest`: the ingest screen
@@ -59,6 +71,14 @@ pub fn ingest(cfg: &Config, dir: &Path, check_only: bool) -> anyhow::Result<()> 
                 Event::Checksums { matched, mismatched, algorithm, file } => {
                     send(Msg::Checksums { matched, mismatched, algorithm: algorithm.to_string(), file: file.to_path_buf() })
                 }
+                Event::CantUpload { files, skip } => {
+                    let (reply, answer) = mpsc::channel();
+                    let name = |cell: &str| cell.rsplit(['/', '\\']).next().unwrap_or(cell).to_string();
+                    send(Msg::Ask { files: files.iter().map(|f| (name(&f.cell), f.why.clone())).collect(), reply });
+                    // No answer (the screen is gone) means stop.
+                    skip.set(answer.recv().unwrap_or(false));
+                }
+                Event::LeftOut(l) => send(Msg::LeftOut(l.clone())),
             });
             send(Msg::Done(result.map_err(|e| format!("{e:#}"))));
         });
@@ -258,6 +278,10 @@ struct Screen {
     pauses: usize,
     paused_secs: u64,
     last_pause: Option<Instant>,
+    /// Waiting for an answer about files that can't be uploaded.
+    ask: Option<Ask>,
+    /// Items left out because of such files.
+    left_out: Option<sacda::waf::LeftOut>,
 }
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -280,6 +304,8 @@ impl Screen {
             pauses: 0,
             paused_secs: 0,
             last_pause: None,
+            ask: None,
+            left_out: None,
             cfg: None,
             created: Vec::new(),
             rb: Rollback::Closed,
@@ -317,6 +343,10 @@ impl Screen {
             match event::read()? {
                 CtEvent::Key(k) if k.kind != KeyEventKind::Release => {
                     let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+                    if self.ask.is_some() {
+                        self.ask_key(if ctrl_c { KeyCode::Char('q') } else { k.code });
+                        continue;
+                    }
                     if self.done.is_some() && self.rollback_key(k.code) {
                         continue;
                     }
@@ -469,7 +499,14 @@ impl Screen {
                 let (m, b) = self.checksums.as_ref().map(|c| (c.0, c.1)).unwrap_or((0, 0));
                 self.checksums = Some((m + matched, b + mismatched, algorithm, file));
             }
+            Msg::Ask { files, reply } => {
+                // A half-asked "stop?" would take the answer meant for this one.
+                self.confirm_stop = false;
+                self.ask = Some(Ask { files, reply, from: 0 });
+            }
+            Msg::LeftOut(l) => self.left_out = Some(l),
             Msg::Done(r) => {
+                self.ask = None;
                 self.finished = Some(self.started.elapsed());
                 self.close_step();
                 self.show_error = r.is_err();
@@ -478,6 +515,69 @@ impl Screen {
                 self.confirm_stop = false;
             }
         }
+    }
+
+    /// Has a step run that creates something on the site? (Checks and the
+    /// firewall check don't.)
+    fn nothing_ingested_yet(&self) -> bool {
+        self.stats.iter().all(|s| s.checking || s.label == run::FIREWALL_STEP)
+    }
+
+    /// Keys while the question about blocked files is up. Only s and q (or Esc)
+    /// answer it: a stray key must not decide.
+    fn ask_key(&mut self, code: KeyCode) {
+        let Some(a) = &mut self.ask else { return };
+        let answer = match code {
+            KeyCode::Char('s') | KeyCode::Char('S') => true,
+            KeyCode::Char('q') | KeyCode::Esc => false,
+            KeyCode::Up | KeyCode::Char('k') => return a.from = a.from.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => return a.from = a.from.saturating_add(1),
+            KeyCode::PageUp => return a.from = a.from.saturating_sub(10),
+            KeyCode::PageDown => return a.from = a.from.saturating_add(10),
+            _ => return,
+        };
+        let _ = a.reply.send(answer);
+        self.ask = None;
+        // The wait for the answer isn't the site being slow.
+        self.last_record = None;
+    }
+
+    fn draw_ask(&mut self, f: &mut Frame, over: ratatui::layout::Rect) {
+        use ratatui::widgets::Clear;
+        let Some(a) = &mut self.ask else { return };
+        let w = over.width.saturating_sub(4).clamp(20, 110).min(over.width);
+        let inner = w.saturating_sub(2).max(1) as usize;
+        let plain = |text: &str| -> Vec<Line<'static>> { wrap_words(text, inner).into_iter().map(Line::from).collect() };
+        let top = plain("The site firewall blocks these files, and organise can't make a copy that passes. Nothing is ingested yet.");
+        let list: Vec<Line> = a
+            .files
+            .iter()
+            .flat_map(|(name, why)| {
+                let mut l = vec![Line::from(Span::styled(name.clone(), Style::new().bold()))];
+                l.extend(wrap_words(why, inner.saturating_sub(2)).into_iter().map(|r| Line::from(Span::styled(format!("  {r}"), Style::new().fg(Color::Gray)))));
+                l
+            })
+            .collect();
+        let mut end = plain(&format!("s = leave out the items with these files and ingest the rest. {} in the bundle folder lists them, with their support IDs.", sacda::waf::BLOCKED));
+        end.extend(plain("q = stop. Nothing is ingested."));
+        // Two borders and two blank rows; the question and the keys always show, the list scrolls.
+        let fixed = top.len() + end.len() + 4;
+        let room = (over.height as usize).saturating_sub(fixed).clamp(1, list.len().max(1));
+        a.from = a.from.min(list.len().saturating_sub(room));
+        let title = if list.len() > room {
+            format!(" {} file(s) can't be uploaded - ↑↓ to see all ", a.files.len())
+        } else {
+            format!(" {} file(s) can't be uploaded ", a.files.len())
+        };
+        let mut text = top;
+        text.push(Line::from(""));
+        text.extend(list.into_iter().skip(a.from).take(room));
+        text.push(Line::from(""));
+        text.extend(end);
+        let h = (text.len() as u16 + 2).min(over.height);
+        let area = ratatui::layout::Rect { x: over.x + (over.width - w) / 2, y: over.y + (over.height - h) / 3, width: w, height: h };
+        f.render_widget(Clear, area);
+        f.render_widget(Paragraph::new(text).block(Block::bordered().title(title).border_style(Style::new().fg(Color::Yellow))), area);
     }
 
     fn scroll(&mut self, by: isize) {
@@ -532,6 +632,7 @@ impl Screen {
         if matches!(self.rb, Rollback::Choosing { .. } | Rollback::Confirm { .. }) {
             self.draw_rollback(f, log);
         }
+        self.draw_ask(f, log);
 
         // The bar.
         let tick = SPIN[(self.started.elapsed().as_millis() / 120) as usize % SPIN.len()];
@@ -546,6 +647,7 @@ impl Screen {
                 Paragraph::new(Line::from(vec![Span::styled("✗ Stopped: ", Style::new().fg(Color::Red).bold()), Span::raw(e.clone())])),
                 bar,
             ),
+            _ if self.ask.is_some() => f.render_widget(Paragraph::new("Waiting for your answer").fg(Color::Yellow).bold(), bar),
             (_, Some(s)) if !s.checking && s.total > 0 => {
                 let pos = self.done_records.min(s.total);
                 let el = s.started.elapsed();
@@ -574,13 +676,19 @@ impl Screen {
             Line::from(Span::styled("Rolling back - deleting what this ingest created ... (q stops it)", Style::new().fg(Color::Yellow)))
         } else if matches!(self.rb, Rollback::Choosing { .. }) {
             Line::from(Span::styled("↑↓ move · Space choose · a all · Enter roll back · Esc close", Style::new().fg(Color::DarkGray)))
+        } else if self.ask.is_some() {
+            Line::from(Span::styled("s skip these files and ingest the rest · q stop · ↑↓ scroll the list", Style::new().fg(Color::Yellow).bold()))
         } else if self.confirm_stop {
             Line::from(Span::styled(
-                "Stop the ingest? Workbench is stopped mid-step; what it already created stays on the site. y = stop, any other key = carry on",
+                if self.nothing_ingested_yet() {
+                    "Stop the ingest? Nothing is ingested yet. y = stop, any other key = carry on"
+                } else {
+                    "Stop the ingest? Workbench is stopped mid-step; what it already created stays on the site. y = stop, any other key = carry on"
+                },
                 Style::new().fg(Color::Yellow).bold(),
             ))
         } else if self.stopping && self.done.is_none() {
-            Line::from(Span::styled("Stopping Workbench ...", Style::new().fg(Color::Yellow)))
+            Line::from(Span::styled(if self.nothing_ingested_yet() { "Stopping ..." } else { "Stopping Workbench ..." }, Style::new().fg(Color::Yellow)))
         } else if let Some(n) = &self.note {
             Line::from(Span::styled(n.clone(), Style::new().fg(Color::Green)))
         } else if matches!(self.done, Some(Err(_))) {
@@ -794,6 +902,10 @@ impl Screen {
         let w = runs.iter().map(|s| s.label.chars().count()).max().unwrap_or(4).max(4);
         out.push(format!("{:<w$}  {:>8}  {:>7}  {:>7}  {:>6}", "Step", "Time", "Done", "Skipped", "Failed"));
         for s in &runs {
+            if s.label == run::FIREWALL_STEP {
+                out.push(format!("{:<w$}  {:>8}  {:>7}  {:>7}  {:>6}", s.label, fmt_dur(s.took.unwrap_or_default()), "-", "-", "-"));
+                continue;
+            }
             let failed = if s.media_failed > 0 { format!("{} (+{} media)", s.failed, s.media_failed) } else { s.failed.to_string() };
             out.push(format!(
                 "{:<w$}  {:>8}  {:>7}  {:>7}  {:>6}",
@@ -810,11 +922,15 @@ impl Screen {
         out.push(String::new());
         out.push(format!("Total {} (checks {}); {created} done", fmt_dur(total), fmt_dur(checks)));
         if new_nodes > 0 {
-            let ingest: Duration = runs.iter().filter(|s| !s.label.starts_with("terms-")).filter_map(|s| s.took).sum();
+            let ingest: Duration = runs.iter().filter(|s| !s.label.starts_with("terms-") && s.label != run::FIREWALL_STEP).filter_map(|s| s.took).sum();
             out.push(format!(
                 "{new_nodes} new node(s), {:.1}s each on average",
                 ingest.as_secs_f64() / new_nodes as f64
             ));
+        }
+        if let Some(l) = &self.left_out {
+            out.push(format!("LEFT OUT: {} item(s) - the site firewall blocks their files. To add them later, check the sheet again.", l.items));
+            out.push(format!("  List: {}", l.list.display()));
         }
         if self.pauses > 0 {
             out.push(format!(
@@ -840,7 +956,7 @@ impl Screen {
         let text: Vec<Line> = lines
             .into_iter()
             .enumerate()
-            .map(|(i, l)| if i == 0 { Line::from(Span::styled(l, Style::new().bold())) } else if l.starts_with("Collection ") { Line::from(Span::styled(l, Style::new().fg(Color::Cyan))) } else { Line::from(l) })
+            .map(|(i, l)| if i == 0 { Line::from(Span::styled(l, Style::new().bold())) } else if l.starts_with("Collection ") { Line::from(Span::styled(l, Style::new().fg(Color::Cyan))) } else if l.starts_with("LEFT OUT") { Line::from(Span::styled(l, Style::new().fg(Color::Yellow).bold())) } else { Line::from(l) })
             .collect();
         f.render_widget(Clear, area);
         f.render_widget(
@@ -922,7 +1038,10 @@ impl Screen {
             _ => String::new(),
         };
         r.push_str("I'm ingesting into an Islandora (Drupal) site with Islandora Workbench, run by `organise` (a tool that\n");
-        r.push_str("turns a spreadsheet into Workbench CSVs + configs). A Workbench step failed. Explain the cause and how to fix it.\n\n");
+        r.push_str(&format!(
+            "turns a spreadsheet into Workbench CSVs + configs). {} Explain the cause and how to fix it.\n\n",
+            if self.failed_step().is_some() { "A Workbench step failed." } else { "organise stopped the ingest." }
+        ));
         r.push_str(&format!("organise {} on {} {}\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH));
         let root = self.workbench_root.clone();
         let rev = std::process::Command::new("git")
@@ -1105,6 +1224,26 @@ fn wrap(l: &str, w: usize) -> Vec<String> {
     chars.chunks(w.max(1)).map(|c| c.iter().collect()).collect()
 }
 
+/// `l` cut into rows of at most `w` characters between words (a longer word is cut).
+fn wrap_words(l: &str, w: usize) -> Vec<String> {
+    let w = w.max(1);
+    let mut out = vec![String::new()];
+    for word in l.split_whitespace() {
+        for piece in wrap(word, w) {
+            let row = out.last_mut().expect("never empty");
+            if row.is_empty() {
+                *row = piece;
+            } else if row.chars().count() + 1 + piece.chars().count() <= w {
+                row.push(' ');
+                row.push_str(&piece);
+            } else {
+                out.push(piece);
+            }
+        }
+    }
+    out
+}
+
 fn fmt_dur(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 {
@@ -1247,6 +1386,76 @@ mod tests {
         // Narrower than the text: cut, never wider than the row.
         let l = progress_line("a long label that does not fit", 1.0, 8);
         assert_eq!(l.spans.iter().map(|s| s.content.chars().count()).sum::<usize>(), 8);
+    }
+
+    /// The screen as text, 100x24.
+    fn drawn(s: &mut Screen) -> String {
+        let mut t = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        t.draw(|f| s.draw(f)).unwrap();
+        let b = t.backend().buffer().clone();
+        (0..24).map(|y| (0..100).map(|x| b[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect()
+    }
+
+    fn asking(n: usize) -> (Screen, mpsc::Receiver<bool>) {
+        let mut s = screen();
+        s.take(Msg::Stage { label: run::FIREWALL_STEP.into(), index: 1, of: 5, total: 9, checking: false });
+        s.confirm_stop = true;
+        let (reply, answer) = mpsc::channel();
+        let files = (1..=n).map(|i| (format!("photo_{i}.jpg"), "still blocked at quality 95/92/90".into())).collect();
+        s.take(Msg::Ask { files, reply });
+        (s, answer)
+    }
+
+    #[test]
+    fn asks_about_blocked_files_and_only_s_skips_them() {
+        let (mut s, answer) = asking(2);
+        assert!(!s.confirm_stop);
+        let d = drawn(&mut s);
+        for want in ["2 file(s) can't be uploaded", "photo_1.jpg", "photo_2.jpg", "s = leave out", "q = stop", "Waiting for your answer"] {
+            assert!(d.contains(want), "no {want:?} in\n{d}");
+        }
+        for k in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char(' ')] {
+            s.ask_key(k);
+        }
+        assert!(answer.try_recv().is_err() && s.ask.is_some());
+        s.ask_key(KeyCode::Char('s'));
+        assert_eq!(answer.try_recv(), Ok(true));
+        assert!(s.ask.is_none());
+        let (mut s, answer) = asking(1);
+        s.ask_key(KeyCode::Esc);
+        assert_eq!(answer.try_recv(), Ok(false));
+    }
+
+    #[test]
+    fn a_long_list_of_blocked_files_scrolls_under_the_choices() {
+        let (mut s, _answer) = asking(40);
+        let d = drawn(&mut s);
+        assert!(d.contains("photo_1.jpg") && !d.contains("photo_40.jpg") && d.contains("q = stop"), "{d}");
+        for _ in 0..20 {
+            s.ask_key(KeyCode::PageDown);
+        }
+        let d = drawn(&mut s);
+        assert!(d.contains("photo_40.jpg") && d.contains("s = leave out"), "{d}");
+    }
+
+    #[test]
+    fn a_stop_in_the_firewall_check_says_nothing_is_ingested() {
+        let mut s = screen();
+        s.take(Msg::Stage { label: run::FIREWALL_STEP.into(), index: 1, of: 5, total: 9, checking: false });
+        s.confirm_stop = true;
+        assert!(drawn(&mut s).contains("Nothing is ingested yet"));
+        s.take(Msg::Stage { label: "components".into(), index: 3, of: 5, total: 9, checking: false });
+        s.confirm_stop = true;
+        assert!(drawn(&mut s).contains("what it already created stays"));
+    }
+
+    #[test]
+    fn left_out_items_are_in_the_stats() {
+        let mut s = screen();
+        s.take(Msg::Stage { label: "items".into(), index: 1, of: 1, total: 1, checking: false });
+        s.take(Msg::LeftOut(sacda::waf::LeftOut { items: 2, list: "/b/blocked-files.csv".into(), empty: vec![] }));
+        s.take(Msg::Done(Ok(())));
+        assert!(s.stats_lines().iter().any(|l| l.starts_with("LEFT OUT: 2 item(s)")));
     }
 
     #[test]

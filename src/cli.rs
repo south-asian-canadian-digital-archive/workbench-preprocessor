@@ -84,6 +84,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_firewall_check: bool,
 
+    /// If the site's firewall blocks a file and organise can't fix it: leave its item out and ingest the rest without
+    /// asking (blocked-files.csv in the bundle lists them)
+    #[arg(long, global = true)]
+    pub skip_blocked: bool,
+
     /// Path to the g/ folder, if organise can't find it
     #[arg(long, value_name = "DIR", global = true)]
     pub g: Option<String>,

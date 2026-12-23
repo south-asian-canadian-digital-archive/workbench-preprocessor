@@ -212,6 +212,7 @@ pub fn write(cfg: &Config, site: &str, table: &Table, report: &Report, applied: 
             let name = e.file_name().to_string_lossy().to_string();
             let ours = name == "bundle.toml"
                 || name == "precheck-report.txt"
+                || name == crate::waf::BLOCKED
                 || name == "items.config.yml"
                 || name == "components.config.yml"
                 || ["update", "delete-old-media"].iter().any(|s| name == format!("{s}.csv") || name == format!("{s}.config.yml"))

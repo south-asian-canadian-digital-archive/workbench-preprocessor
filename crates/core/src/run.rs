@@ -27,6 +27,29 @@ pub enum Event<'a> {
     Paused { seconds: u64 },
     /// A run's file checksums were saved: how many matched Drupal's, how many didn't.
     Checksums { matched: usize, mismatched: usize, algorithm: &'a str, file: &'a Path },
+    /// Nothing is ingested yet, and these files can't get past the site's
+    /// firewall. Set `skip` to leave their items out and go on; left as it is,
+    /// the run stops.
+    CantUpload { files: &'a [crate::waf::CantUpload], skip: &'a std::cell::Cell<bool> },
+    /// Items were taken out because of such files.
+    LeftOut(&'a crate::waf::LeftOut),
+}
+
+/// The firewall check's `Stage` label. It sends nothing Drupal keeps.
+pub const FIREWALL_STEP: &str = "firewall check";
+
+/// Replace a bundle CSV in one go: a stop halfway never leaves half a file.
+pub(crate) fn replace_csv(p: &Path, h: &csv::StringRecord, rows: &[&csv::StringRecord]) -> Result<()> {
+    let tmp = p.with_extension("csv.organise-tmp");
+    let mut w = csv::Writer::from_path(&tmp)?;
+    w.write_record(h)?;
+    for r in rows {
+        w.write_record(*r)?;
+    }
+    w.flush()?;
+    drop(w);
+    std::fs::rename(&tmp, p)?;
+    Ok(())
 }
 
 /// The identifiers a bundle's create jobs would make (components and items,
@@ -151,8 +174,13 @@ fn guard_media(cfg: &Config, dir: &Path, m: &Manifest, steps: &[&Step], ev: &mut
     let mut nids: Vec<String> = per_step.iter().flat_map(|(_, _, rows, col)| rows.iter().filter_map(|r| r.get(*col).map(|v| v.trim().to_string()))).filter(|v| !v.is_empty()).collect();
     nids.sort();
     nids.dedup();
+    // Emptied by an earlier run of this bundle: Workbench has nothing to do there.
+    let mut empty: Vec<String> = per_step.iter().filter(|(_, _, rows, _)| rows.is_empty()).map(|(name, ..)| name.clone()).collect();
+    if deletes && replacing.is_empty() {
+        empty.push(crate::bundle::DELETE_OLD_MEDIA.to_string());
+    }
     if nids.is_empty() {
-        return Ok(vec![]);
+        return Ok(empty);
     }
     ev(Event::Line(&format!(
         "Checking that the {} item(s) getting a file have no media {}...",
@@ -179,7 +207,7 @@ fn guard_media(cfg: &Config, dir: &Path, m: &Manifest, steps: &[&Step], ev: &mut
     }
     if has.is_empty() {
         ev(Event::Line(if deletes { "  none of them has other media" } else { "  none of them has media yet" }));
-        return Ok(vec![]);
+        return Ok(empty);
     }
     let shown: Vec<String> = has.iter().take(8).map(|(n, k)| format!("node {n} ({k} media)")).collect();
     ev(Event::Line(&format!(
@@ -189,25 +217,12 @@ fn guard_media(cfg: &Config, dir: &Path, m: &Manifest, steps: &[&Step], ev: &mut
         shown.join(", "),
         if has.len() > shown.len() { format!(", +{} more", has.len() - shown.len()) } else { String::new() }
     )));
-    let write = |p: &Path, h: &csv::StringRecord, rows: &[&csv::StringRecord]| -> Result<()> {
-        let tmp = p.with_extension("csv.organise-tmp");
-        let mut w = csv::Writer::from_path(&tmp)?;
-        w.write_record(h)?;
-        for r in rows {
-            w.write_record(*r)?;
-        }
-        w.flush()?;
-        drop(w);
-        std::fs::rename(&tmp, p)?;
-        Ok(())
-    };
-    let mut empty = Vec::new();
     for (name, h, rows, col) in per_step {
         let keep: Vec<&csv::StringRecord> = rows.iter().filter(|r| !r.get(col).is_some_and(|v| has.contains_key(v.trim()))).collect();
         if keep.len() == rows.len() {
             continue;
         }
-        write(&dir.join(format!("{name}.csv")), &h, &keep)?;
+        replace_csv(&dir.join(format!("{name}.csv")), &h, &keep)?;
         if keep.is_empty() {
             empty.push(name);
         }
@@ -215,7 +230,7 @@ fn guard_media(cfg: &Config, dir: &Path, m: &Manifest, steps: &[&Step], ev: &mut
     if !keep_old.is_empty() {
         let left: Vec<csv::StringRecord> = replacing.iter().filter(|x| !keep_old.contains(*x)).map(|x| csv::StringRecord::from(vec![x.as_str()])).collect();
         let refs: Vec<&csv::StringRecord> = left.iter().collect();
-        write(&delete_csv, &csv::StringRecord::from(vec!["media_id"]), &refs)?;
+        replace_csv(&delete_csv, &csv::StringRecord::from(vec!["media_id"]), &refs)?;
         ev(Event::Line(&format!("  their old media ({}) is kept: nothing is deleted for an item that gets no new file", keep_old.len())));
         if left.is_empty() {
             empty.push(crate::bundle::DELETE_OLD_MEDIA.to_string());
@@ -226,6 +241,9 @@ fn guard_media(cfg: &Config, dir: &Path, m: &Manifest, steps: &[&Step], ev: &mut
 
 /// `--no-firewall-check`: skip the JPEG firewall check for this run.
 pub static SKIP_FIREWALL_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--skip-blocked`: leave out items whose file can't get past the firewall, without asking.
+pub static SKIP_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Lines Workbench prints once per record.
 fn is_record(line: &str) -> bool {
@@ -651,11 +669,23 @@ pub fn run_bundle_with(cfg: &Config, dir: &Path, check_only: bool, ev: &mut dyn 
     let runs = usize::from(jpegs > 0) + if check_only { terms.len() + rest.len() } else { 2 * (terms.len() + rest.len()) };
     let mut n = 0;
     let mut waf_summary = None;
+    let mut left_out = None;
     if jpegs > 0 {
         n += 1;
-        ev(Event::Stage { label: "firewall check", index: n, of: runs, total: jpegs, checking: false });
-        waf_summary = crate::waf::prepare(cfg, dir, &m, waf, crate::waf::Scope::Jpegs, ev)?.summary();
+        ev(Event::Stage { label: FIREWALL_STEP, index: n, of: runs, total: jpegs, checking: false });
+        let checked = crate::waf::prepare(cfg, dir, &m, waf, crate::waf::Scope::Jpegs, ev)?;
+        waf_summary = checked.summary();
+        if let Some(left) = checked.left_out {
+            rest.retain(|s| !left.empty.contains(&s.name));
+            if rest.is_empty() {
+                say(ev, "\nNothing left to ingest - every item has a file that can't be uploaded.".into());
+                return Ok(());
+            }
+            left_out = Some(left.summary());
+        }
     }
+    // Again: steps with nothing left are gone.
+    let runs = usize::from(jpegs > 0) + if check_only { terms.len() + rest.len() } else { 2 * (terms.len() + rest.len()) };
     let check = |ev: &mut dyn FnMut(Event), step: &Step, n: &mut usize| -> Result<()> {
         *n += 1;
         let label = format!("check {}", step.name);
@@ -796,7 +826,7 @@ pub fn run_bundle_with(cfg: &Config, dir: &Path, check_only: bool, ev: &mut dyn 
         for p in &problems {
             say(ev, format!("  {p}"));
         }
-        if let Some(s) = &waf_summary {
+        for s in waf_summary.iter().chain(&left_out) {
             say(ev, s.clone());
         }
         if problems.iter().any(|p| p.contains("Media for ") && p.contains(" not created")) {
@@ -805,7 +835,7 @@ pub fn run_bundle_with(cfg: &Config, dir: &Path, check_only: bool, ev: &mut dyn 
         bail!("{} Workbench error(s) during the ingest", problems.len());
     }
     say(ev, "\nIngest finished. Derivatives (thumbnails, OCR) keep generating on the site for a while.".into());
-    if let Some(s) = waf_summary {
+    for s in waf_summary.into_iter().chain(left_out) {
         say(ev, s);
     }
     Ok(())
@@ -963,16 +993,13 @@ mod guard_media_tests {
 
     #[test]
     fn leaves_out_items_with_media_and_keeps_replacements_that_are_expected() {
-        let g = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-        let Ok(mut cfg) = Config::load_from(&g) else { return };
         // node 10: no media (gets its file); 11: media from another run (left out);
         // 12: only the media being replaced (goes ahead); 13: the old media plus a
         // new one (left out, and its old media isn't deleted).
         let host = fake(vec![("10", vec![]), ("11", vec![500]), ("12", vec![600, 601]), ("13", vec![700, 799])]);
-        let site = cfg.sacda.sites.get_mut("dev").unwrap();
-        site.host = host;
         let t = tempfile::tempdir().unwrap();
         let d = t.path();
+        let cfg = Config::for_tests(&d.join("g"), &host);
         std::fs::write(d.join("add-media-image.csv"), "node_id,file\n10,a.jpg\n11,b.jpg\n12,c.jpg\n13,d.jpg\n").unwrap();
         std::fs::write(d.join("delete-old-media.csv"), "media_id\n600\n601\n700\n").unwrap();
         let m = Manifest {
@@ -1001,5 +1028,9 @@ mod guard_media_tests {
         let mut empty = guard_media(&cfg, d, &m, &[&add, &del], &mut |_| {}).unwrap();
         empty.sort();
         assert_eq!(empty, ["add-media-image", crate::bundle::DELETE_OLD_MEDIA]);
+        // The same bundle again: those steps are still empty, so still not run.
+        let mut again = guard_media(&cfg, d, &m, &[&add, &del], &mut |_| {}).unwrap();
+        again.sort();
+        assert_eq!(again, empty);
     }
 }
