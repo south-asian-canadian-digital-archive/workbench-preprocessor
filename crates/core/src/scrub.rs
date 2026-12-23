@@ -226,7 +226,7 @@ impl<'a> Jpeg<'a> {
                         bail!("not an 8-bit JPEG");
                     }
                     (h, w) = (usize::from(u16::from_be_bytes([d[1], d[2]])), usize::from(u16::from_be_bytes([d[3], d[4]])));
-                    comps = d[6..].chunks_exact(3).map(|c| (c[0], usize::from(c[1] >> 4), usize::from(c[1] & 15))).collect();
+                    comps = d[6..].as_chunks::<3>().0.iter().map(|c| (c[0], usize::from(c[1] >> 4), usize::from(c[1] & 15))).collect();
                 }
                 0xC2 => bail!("progressive JPEG"),
                 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCF => bail!("lossless, hierarchical or arithmetic-coded JPEG"),
@@ -259,7 +259,7 @@ impl<'a> Jpeg<'a> {
                         bail!("JPEG with more than one scan");
                     }
                     let (hm, vm) = (comps.iter().map(|c| c.1).max().unwrap_or(1), comps.iter().map(|c| c.2).max().unwrap_or(1));
-                    for s in d[1..1 + 2 * n].chunks_exact(2) {
+                    for s in d[1..1 + 2 * n].as_chunks::<2>().0 {
                         let c = comps.iter().find(|c| c.0 == s[0]).context(cut)?;
                         let t = (usize::from(s[1] >> 4), usize::from(s[1] & 15));
                         if j.dc.get(t.0).is_none_or(Option::is_none) || j.ac.get(t.1).is_none_or(Option::is_none) {
